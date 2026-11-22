@@ -3,7 +3,7 @@
 use std::cmp::Ordering;
 use std::collections::HashSet;
 
-use chrono::{DateTime, Utc};
+use jiff::Timestamp;
 use serde_json::Value;
 
 use crate::config::Epoch;
@@ -21,7 +21,7 @@ pub fn field<'a>(record: &'a Value, path: &str) -> Option<&'a Value> {
 /// would round, and neighbours would compare equal.
 #[derive(Debug, Clone)]
 pub enum CursorValue {
-    Time(DateTime<Utc>),
+    Time(Timestamp),
     Int(i128),
     Number(f64),
     Text(String),
@@ -116,7 +116,7 @@ pub fn raw(v: &Value) -> String {
 pub struct Range {
     kind: Option<Kind>,
     by_kind: [KindRange; 3],
-    cap: Option<DateTime<Utc>>,
+    cap: Option<Timestamp>,
     epoch: Option<Epoch>,
     future: [usize; 3],
 }
@@ -154,7 +154,7 @@ impl CursorValue {
 impl Range {
     /// A range whose values must be of the same kind as this watermark, and
     /// whose timestamps (and `epoch` numbers) must not be later than `cap`.
-    pub fn new(watermark: Option<&str>, cap: Option<DateTime<Utc>>, epoch: Option<Epoch>) -> Range {
+    pub fn new(watermark: Option<&str>, cap: Option<Timestamp>, epoch: Option<Epoch>) -> Range {
         Range {
             kind: watermark.map(|w| CursorValue::parse(w).kind()),
             cap,
@@ -221,13 +221,13 @@ impl Range {
 /// sentinel date) would otherwise become the watermark, and every later
 /// record would never be fetched. Numbers are capped only with
 /// an `epoch` unit, since a counter has none; text is not capped.
-pub fn beyond(c: &CursorValue, cap: Option<DateTime<Utc>>, epoch: Option<Epoch>) -> bool {
+pub fn beyond(c: &CursorValue, cap: Option<Timestamp>, epoch: Option<Epoch>) -> bool {
     let Some(cap) = cap else {
         return false;
     };
     let limit = epoch.map(|e| match e {
-        Epoch::Seconds => i128::from(cap.timestamp()),
-        Epoch::Milliseconds => i128::from(cap.timestamp_millis()),
+        Epoch::Seconds => i128::from(cap.as_second()),
+        Epoch::Milliseconds => i128::from(cap.as_millisecond()),
     });
     match (c, limit) {
         (CursorValue::Time(t), _) => *t > cap,
