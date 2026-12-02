@@ -85,6 +85,14 @@ async fn fetch_url(
     limit: u64,
     timeout: Duration,
 ) -> Result<String> {
+    let url = reqwest::Url::parse(src).context("invalid spec URL")?;
+    // A signed spec URL may carry credentials under arbitrary query keys.
+    let mut display_url = url.clone();
+    let _ = display_url.set_username("");
+    let _ = display_url.set_password(None);
+    display_url.set_query(None);
+    display_url.set_fragment(None);
+    let shown = crate::http::masked_url(&display_url, &[]);
     let download = async {
         let mut builder = reqwest::Client::builder();
         for (host, addrs) in pins {
@@ -93,17 +101,18 @@ async fn fetch_url(
         let resp = builder
             .user_agent(concat!("apisip/", env!("CARGO_PKG_VERSION")))
             .build()?
-            .get(src)
+            .get(url)
             .header(
                 "accept",
                 "application/json, application/yaml;q=0.9, */*;q=0.5",
             )
             .send()
             .await
-            .with_context(|| format!("fetching spec {src}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("fetching spec {shown}"))?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("fetching spec {src}: HTTP {status}");
+            bail!("fetching spec {shown}: HTTP {status}");
         }
         let hint = format!(
             "over the {} MiB limit for a spec download: save the spec to a file and pass its path",
@@ -111,13 +120,13 @@ async fn fetch_url(
         );
         let body = crate::http::read_limited(resp, limit, &hint)
             .await
-            .with_context(|| format!("fetching spec {src}"))?;
+            .with_context(|| format!("fetching spec {shown}"))?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     };
     match tokio::time::timeout(timeout, download).await {
         Ok(text) => text,
         Err(_) => bail!(
-            "fetching spec {src}: no complete answer after {timeout:?}: save the spec to a file \
+            "fetching spec {shown}: no complete answer after {timeout:?}: save the spec to a file \
              and pass its path"
         ),
     }
@@ -1073,7 +1082,7 @@ mod tests {
         timeout: Duration,
     ) -> Result<String> {
         let url = format!(
-            "http://spec.invalid:{}/openapi.json",
+            "http://demo-user:demo-pass@spec.invalid:{}/openapi.json?token=demo-token",
             server.address().port()
         );
         let pins = [("spec.invalid".to_string(), vec![*server.address()])];
@@ -1100,6 +1109,10 @@ mod tests {
             err.contains("over the 1 MiB limit for a spec download"),
             "{err}"
         );
+        assert!(
+            !err.contains("demo-user") && !err.contains("demo-pass") && !err.contains("demo-token"),
+            "spec size error exposed URL credentials"
+        );
     }
 
     #[tokio::test]
@@ -1122,5 +1135,9 @@ mod tests {
             .expect_err("slow pinned spec must time out")
             .to_string();
         assert!(err.contains("no complete answer after 100ms"), "{err}");
+        assert!(
+            !err.contains("demo-user") && !err.contains("demo-pass") && !err.contains("demo-token"),
+            "spec timeout error exposed URL credentials"
+        );
     }
 }
