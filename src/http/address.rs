@@ -261,16 +261,27 @@ fn hosts_as_written(source: &Source) -> (Vec<String>, Unreadable) {
     let (mut hosts, mut unreadable) = (Vec::<String>::new(), Vec::new());
     for (key, raw) in urls {
         let filled = crate::config::interpolate(raw);
+        // A `://` after a `/`, `?` or `#`, as in `?next=http://…`, is no scheme.
+        let scheme = raw
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .filter(|s| !s.contains(['/', '?', '#']));
         // A relative `token_url` names the `base_url` host, already counted.
         let relative = key == "token_url"
             && match &filled {
                 Ok(f) => !f.starts_with("http"),
-                // A `://` after a `/`, `?` or `#`, as in `?next=http://…`, is no scheme.
-                Err(_) => !raw
-                    .find("://")
-                    .is_some_and(|i| !raw[..i].contains(['/', '?', '#'])),
+                Err(_) => scheme.is_none(),
             };
-        if relative || authority(raw).contains("${") {
+        if relative {
+            continue;
+        }
+        if authority(raw).contains("${") {
+            // A variable in the scheme can hide the host from the checks.
+            if scheme.is_some_and(|s| s.contains("${"))
+                && let Err(e) = filled
+            {
+                unreadable.push((key, format!("{e:#}")));
+            }
             continue;
         }
         let url = url::Url::parse(raw)
