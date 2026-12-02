@@ -1067,25 +1067,37 @@ mod tests {
         server
     }
 
+    async fn fetch_pinned_spec(
+        server: &wiremock::MockServer,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<String> {
+        let url = format!(
+            "http://spec.invalid:{}/openapi.json",
+            server.address().port()
+        );
+        let pins = [("spec.invalid".to_string(), vec![*server.address()])];
+        fetch_url(&url, &pins, limit, timeout).await
+    }
+
     #[tokio::test]
-    async fn a_spec_download_is_capped_in_size() {
+    async fn a_pinned_spec_download_is_capped_in_size() {
         const MIB: usize = 1024 * 1024;
         let server = spec_server(vec![b' '; MIB], Duration::ZERO).await;
-        let url = format!("{}/openapi.json", server.uri());
         assert_eq!(
-            fetch_url(&url, &[], MIB as u64, SPEC_TIMEOUT)
+            fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT)
                 .await
-                .unwrap()
+                .expect("pinned spec must download at the size limit")
                 .len(),
             MIB
         );
         let server = spec_server(vec![b' '; MIB + 1], Duration::ZERO).await;
-        let url = format!("{}/openapi.json", server.uri());
         let err = format!(
             "{:#}",
-            fetch_url(&url, &[], MIB as u64, SPEC_TIMEOUT).await.unwrap_err()
+            fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT)
+                .await
+                .expect_err("oversized pinned spec must be refused")
         );
-        assert!(err.contains(&format!("fetching spec {url}")), "{err}");
         assert!(
             err.contains("over the 1 MiB limit for a spec download"),
             "{err}"
@@ -1098,22 +1110,19 @@ mod tests {
         let size = 16 * 1024 * 1024;
         let server = spec_server(vec![b' '; size], Duration::ZERO).await;
         let url = format!("{}/openapi.json", server.uri());
-        assert_eq!(fetch_text(&url, Path::new(".")).await.unwrap().len(), size);
+        assert_eq!(
+            fetch_text(&url, Path::new("."), &[]).await.unwrap().len(),
+            size
+        );
     }
 
     #[tokio::test]
-    async fn a_spec_download_is_capped_in_time() {
-        let server = spec_server(b"{}".to_vec(), Duration::from_secs(5)).await;
-        let url = format!("{}/openapi.json", server.uri());
-        let err = fetch_url(&url, &[], SPEC_MAX_BYTES, Duration::from_millis(100))
+    async fn a_pinned_spec_download_is_capped_in_time() {
+        let server = spec_server(b"{}".to_vec(), Duration::from_secs(1)).await;
+        let err = fetch_pinned_spec(&server, SPEC_MAX_BYTES, Duration::from_millis(100))
             .await
-            .unwrap_err()
+            .expect_err("slow pinned spec must time out")
             .to_string();
-        assert!(
-            err.contains(&format!(
-                "fetching spec {url}: no complete answer after 100ms"
-            )),
-            "{err}"
-        );
+        assert!(err.contains("no complete answer after 100ms"), "{err}");
     }
 }

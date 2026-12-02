@@ -168,7 +168,7 @@ fn unused(source: &Source, hosts: &[(String, bool)]) -> Vec<String> {
             let key = printable(key);
             format!(
                 "warning: the \"{key}\" entry of address_class under [source] is never \
-                 checked: it matches neither the base_url host nor the token_url host; \
+                 checked: it does not match the base_url, token_url or spec URL host; \
                  fix the host name or remove the entry"
             )
         });
@@ -552,7 +552,7 @@ mod tests {
         assert!(warnings[1].contains("\"[::1]\" entry") && warnings[1].contains("IP address"));
         assert!(
             warnings[2].contains("\"old.example.test\" entry")
-                && warnings[2].contains("matches neither"),
+                && warnings[2].contains("does not match"),
             "{}",
             warnings[2]
         );
@@ -589,7 +589,7 @@ mod tests {
             .insert("[api.example.test]".into(), AddressClass::Public);
         let warnings = unused(&s, &domain_hosts(&s).unwrap());
         assert_eq!(warnings.len(), 1, "{warnings:#?}");
-        assert!(warnings[0].contains("matches neither"), "{}", warnings[0]);
+        assert!(warnings[0].contains("does not match"), "{}", warnings[0]);
 
         let mut s = source("https://api.example.test", None);
         s.address_class
@@ -654,6 +654,36 @@ mod tests {
             [("localhost".to_string(), Some(AddressClass::Loopback))]
         );
         assert!(new_hosts(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn update_records_the_spec_host_with_an_unreadable_token_url() {
+        let before = source("http://127.0.0.1:1/v1", None);
+        let mut after = source("http://127.0.0.1:1/v1", Some("https://[invalid/token"));
+        after.spec = "http://localhost:1/openapi.json".into();
+        let (_, unreadable) = hosts_as_written(&after);
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].0, "token_url");
+        assert_eq!(
+            new_hosts(&after, &before),
+            [("localhost".to_string(), Some(AddressClass::Loopback))],
+            "update must record the spec host despite an unreadable token_url"
+        );
+    }
+
+    #[test]
+    fn a_cross_host_spec_address_class_is_used() {
+        let mut s = source("https://api.example.test/v1", None);
+        s.spec = "https://spec.example.test/openapi.json".into();
+        s.address_class = BTreeMap::from([
+            ("api.example.test".into(), AddressClass::Public),
+            ("SPEC.example.test".into(), AddressClass::Public),
+        ]);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert!(
+            warnings.is_empty(),
+            "unexpected address_class warnings: {warnings:?}"
+        );
     }
 
     #[test]

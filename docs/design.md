@@ -102,6 +102,10 @@ In every case the runtime also adapts to live headers.
 
 Delivery is **at least once**. The comparison against the watermark is inclusive (`≥`), because losing a record at the boundary is worse than repeating one: the cursor is compared at the precision the API returns, often the second, and a record updated in the watermark's second, or a bulk update stamped with one second, would be lost by a strict comparison. Integer cursors compare exactly across the whole `i64` and `u64` range, so snowflake ids and nanosecond epochs above 2^53 never round onto their neighbours; other numbers compare as doubles.
 
+Mixed cursor values compare by kind first (timestamp, number, text). A stream
+uses the watermark's kind when it has one, and tracks boundary fingerprints
+separately by kind so a stray value cannot displace the committed boundary.
+
 - **Unchanged boundary records are skipped.** At each commit, the stream state stores `boundary`: the 64-bit FNV-1a fingerprints of the written records whose cursor equals the new watermark. A fingerprint hashes the record with keys sorted recursively, without the `_apisip_*` fields. FNV-1a is written inline and is stable across Rust versions. On the next run, a record whose cursor equals the watermark and whose fingerprint is in the set counts as `unchanged` and is not written. A changed or new record at that cursor is kept, so a run where nothing changed writes nothing.
 - **Cap:** above 10,000 boundary records the set is not stored; the run keeps the duplicates and warns.
 - **Scope:** filter and early-stop streams. `--full-refresh` ignores the set as it ignores the watermark.
@@ -217,7 +221,7 @@ There is no lock on the destination. A lease on S3 needs an expiry, so a crashed
 
 One crate, a lib plus the `apisip` binary:
 
-- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0.
+- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0. Downloads use the checked addresses when the spec host has a recorded address class, and are limited to 64 MiB and five minutes.
 - **`detect/`:** turns a spec into stream definitions.
   - **Candidates:** `GET` with no required path params, whose success response declares a JSON body. The rest are listed as "skipped: needs parent stream", since child streams are a follow-up.
   - **Records:** the 200 schema is an array, or an object with one array property.
@@ -243,7 +247,7 @@ One crate, a lib plus the `apisip` binary:
 - **`state/`:** the staged commit, the watermarks in `<destination>/_apisip/state.json`, and the run manifests in `_apisip/runs/<run_id>.json`.
 - **`views/`:** generation of the current-state and history SQL files.
 - **`cmd/update.rs`, `cmd/schema_merge.rs`:** the spec diff, the three-way merges against `.apisip/baseline.toml` and `.apisip/schemas/`, and in-place edits with `toml_edit`.
-- **`cmd/inspect.rs`, `cmd/replay.rs`:** read the destination's state, manifests and quarantine; replay commits through the same staged path as `run`.
+- **`cmd/inspect.rs`, `cmd/replay.rs`:** read the destination's state, manifests and quarantine. Inspect shows page counts from the run manifests. Replay commits through the same staged path as `run`.
 
 Main crates: `tokio`, `reqwest` (rustls), `serde`, `serde_json`, `serde-saphyr` (reads YAML specs), `toml`, `toml_edit`, `clap`, `inquire`, `dotenvy`, `object_store` (aws), `arrow`, `parquet` (async, object_store), `futures`, `async-stream`, `tracing`, `anyhow`, `jiff`, `url`, `rand`. Dev crates: `wiremock`, `tempfile`, `assert_cmd`, `rexpect`.
 
