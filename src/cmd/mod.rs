@@ -114,7 +114,7 @@ pub(crate) fn load_schema(
 
 /// One warning per `.env` variable that the process environment overrides.
 /// A `.env` this cannot read gives no warning: a warning never fails a command.
-pub fn shadow_warnings(ws: &Workspace) -> Vec<String> {
+fn shadow_warnings(ws: &Workspace) -> Vec<String> {
     crate::envfile::shadowed(&ws.env_path())
         .unwrap_or_default()
         .into_iter()
