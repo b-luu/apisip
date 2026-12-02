@@ -1092,12 +1092,10 @@ mod tests {
             MIB
         );
         let server = spec_server(vec![b' '; MIB + 1], Duration::ZERO).await;
-        let err = format!(
-            "{:#}",
-            fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT)
-                .await
-                .expect_err("oversized pinned spec must be refused")
-        );
+        let Err(err) = fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT).await else {
+            panic!("oversized pinned spec must be refused");
+        };
+        let err = format!("{err:#}");
         assert!(
             err.contains("over the 1 MiB limit for a spec download"),
             "{err}"
