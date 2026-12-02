@@ -2,7 +2,7 @@
 //! Files are always written with mode 0600.
 
 use std::collections::HashSet;
-use std::io::Write;
+use std::io::{BufRead, BufReader, Write};
 use std::path::Path;
 use std::sync::OnceLock;
 
@@ -52,10 +52,14 @@ pub(crate) fn read(path: &Path) -> Result<Vec<(String, String)>> {
     if !path.exists() {
         return Ok(Vec::new());
     }
+    let mut file = BufReader::new(
+        std::fs::File::open(path).with_context(|| format!("reading {}", path.display()))?,
+    );
+    if file.fill_buf()?.starts_with("\u{feff}".as_bytes()) {
+        file.consume("\u{feff}".len());
+    }
     let mut out = Vec::new();
-    for item in dotenvy::from_path_iter(path)
-        .map_err(|e| anyhow::anyhow!("reading {}: {}", path.display(), describe(&e)))?
-    {
+    for item in dotenvy::from_read_iter(file) {
         out.push(
             item.map_err(|e| anyhow::anyhow!("parsing {}: {}", path.display(), describe(&e)))?,
         );
