@@ -720,6 +720,10 @@ mod tests {
             read("https://api.example.test", Some("/oauth/${UNSET}")),
             (vec!["api.example.test".to_string()], vec![])
         );
+        assert_eq!(
+            read("https://api.example.test", Some("/oauth/token")),
+            (vec!["api.example.test".to_string()], vec![])
+        );
         for t in [
             "/oauth/${UNSET}?next=http://a.test",
             "${UNSET}?next=http://a.test",
