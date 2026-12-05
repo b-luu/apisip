@@ -1057,13 +1057,13 @@ fn update_merges_the_v2_spec() {
     // A run sees the undeclared `nickname`; the same spec offers to declare it.
     apisip(d).arg("run").assert().success();
     let users_schema = d.join("schemas/users.json");
-    apisip(d)
-        .args(["update", "--check"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "? nickname (string): undeclared, seen in each recent run",
-        ));
+    let check = apisip(d).args(["update", "--check"]).assert().success();
+    let out = stdout(&check);
+    assert!(out.contains("? nickname (string): undeclared, seen in each recent run"));
+    assert!(
+        out.contains("undeclared field nickname ("),
+        "update did not report the last run's schema drift"
+    );
     let spawn = |args: &[&str]| {
         let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("apisip"));
         cmd.arg("-C")

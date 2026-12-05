@@ -637,6 +637,10 @@ fn update_prints_schema_field_names_without_control_characters() {
         "schema update did not print a sanitized field name"
     );
     assert!(!stdout.contains("display\tname"));
+    assert!(
+        !stdout.contains("keeps your version of:"),
+        "an accepted schema change was reported as keeping the local version"
+    );
 
     let schema = std::fs::read(dir.path().join("schemas/users.json")).unwrap();
     let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
