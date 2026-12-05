@@ -442,12 +442,12 @@ impl Plan {
                 let (f, shape) = &s.undeclared[*i];
                 schema_merge::adopt(&mut out, f, shape);
             }
-            let not_taken: Vec<&str> = s
+            let not_taken: Vec<String> = s
                 .changes
                 .iter()
                 .zip(take)
                 .filter(|(c, t)| c.kind != Kind::AlreadyApplied && !**t)
-                .map(|(c, _)| c.field.as_str())
+                .map(|(c, _)| super::printable(&c.field))
                 .collect();
             if !not_taken.is_empty() {
                 kept.push(format!(

@@ -612,6 +612,38 @@ fn update_refuses_a_token_url_that_references_the_environment() {
 }
 
 #[test]
+fn update_prints_schema_field_names_without_control_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = fixture("openapi30.yaml");
+    apisip(dir.path())
+        .args(["init", &original, "--yes", "--streams", "users"])
+        .assert()
+        .success();
+
+    let updated = dir.path().join("updated.yaml");
+    let spec = std::fs::read_to_string(original).unwrap().replace(
+        "            email: {type: string}",
+        "            email: {type: string}\n            \"display\\tname\": {type: string}",
+    );
+    std::fs::write(&updated, spec).unwrap();
+
+    let output = apisip(dir.path())
+        .args(["update", "--yes", updated.to_str().unwrap()])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
+    assert!(
+        stdout.contains("+ display name (string)"),
+        "schema update did not print a sanitized field name"
+    );
+    assert!(!stdout.contains("display\tname"));
+
+    let schema = std::fs::read(dir.path().join("schemas/users.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+    assert_eq!(schema["properties"]["display\tname"]["type"], "string");
+}
+
+#[test]
 fn update_strips_control_characters_from_refusal_reasons() {
     // A refusal reason quotes the spec: an escape sequence in it must not
     // reach the terminal.

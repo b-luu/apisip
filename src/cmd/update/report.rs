@@ -77,7 +77,8 @@ pub(super) fn print_diff(
         }
         for (f, shape) in &s.undeclared {
             println!(
-                "  ? {f} ({}): undeclared, seen in each recent run",
+                "  ? {} ({}): undeclared, seen in each recent run",
+                printable(f),
                 shape.label()
             );
         }
@@ -132,7 +133,8 @@ pub(super) async fn print_drift(store: &Store, config: &Config, new_spec: &Spec)
                 .and_then(|r| r.split([' ', '.', '[']).next());
             let now = top.is_some_and(|f| declared.contains(f));
             println!(
-                "  {line}{}",
+                "  {}{}",
+                printable(&line),
                 if now {
                     " (declared in the new spec)"
                 } else {

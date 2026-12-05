@@ -46,7 +46,7 @@ impl FieldMerge {
     /// What the spec changed. Without an edit here, that is also what
     /// taking the spec's side does to the current file.
     pub(crate) fn describe(&self) -> String {
-        let f = &self.field;
+        let f = crate::cmd::printable(&self.field);
         match (&self.base, &self.theirs) {
             (None, Some(t)) => format!("+ {f} ({})", label(t)),
             (Some(m), None) => format!("- {f} ({}), removed from the spec", label(m)),
