@@ -8,12 +8,12 @@ use std::pin::pin;
 use std::sync::Arc;
 
 use anyhow::{Context, Result, bail};
-use chrono::{DateTime, Utc};
 use futures::{StreamExt, TryStreamExt};
+use jiff::Timestamp;
 use serde_json::Value;
 use tokio::sync::Mutex;
 
-use crate::config::{Cast, Config, Format, Mode, StreamConfig};
+use crate::config::{Cast, Config, Epoch, Format, Mode, StreamConfig};
 use crate::http::{self, ApiClient};
 use crate::incremental::{
     Boundary, BoundaryTracker, CursorValue, EarlyStop, MAX_BOUNDARY, Range, beyond, field,
@@ -99,7 +99,7 @@ pub async fn run(ws: &Workspace, options: RunOptions) -> Result<bool> {
     };
     let client = ApiClient::for_config(&config)?;
     let store = Arc::new(Store::open(&config.destination, &ws.dir)?);
-    let layout = Layout::new(Utc::now());
+    let layout = Layout::new(Timestamp::now());
     let folder_id = ws.folder_id()?;
     let state = claim(&store, &folder_id).await?;
     // Leftovers of an interrupted run were never committed: drop them.
@@ -221,20 +221,19 @@ struct Fetch<'a> {
     mistyped_cursors: usize,
 }
 
-/// The latest timestamp cursor that may move a watermark in this run. None
-/// when the skew is too large to add: no cap.
-fn cursor_cap(ctx: &Ctx) -> Option<DateTime<Utc>> {
-    chrono::Duration::from_std(ctx.config.source.max_cursor_skew)
+/// The latest timestamp or epoch-number cursor that may move a watermark
+/// in this run. None when the skew is too large to add: no cap.
+fn cursor_cap(ctx: &Ctx) -> Option<Timestamp> {
+    jiff::SignedDuration::try_from(ctx.config.source.max_cursor_skew)
         .ok()
-        .and_then(|d| ctx.layout.started.checked_add_signed(d))
+        .and_then(|d| ctx.layout.started.checked_add(d).ok())
 }
 
 /// How the cap reads in a warning: the time, and where it comes from.
-fn cap_text(ctx: &Ctx, cap: DateTime<Utc>) -> String {
+fn cap_text(ctx: &Ctx, cap: Timestamp) -> String {
     format!(
-        "{} (run start + {})",
-        cap.to_rfc3339_opts(chrono::SecondsFormat::Secs, true),
-        humantime::format_duration(ctx.config.source.max_cursor_skew)
+        "{cap:.0} (run start + {})",
+        crate::config::format_duration(ctx.config.source.max_cursor_skew)
     )
 }
 
@@ -262,8 +261,9 @@ async fn prepare<'a>(
         _ => None,
     };
     let cap = cursor_cap(ctx);
+    let epoch = s.incremental.as_ref().and_then(|i| i.epoch);
     if let (Some(w), Some(c)) = (&watermark, cap)
-        && beyond(&CursorValue::parse(w), cap)
+        && beyond(&CursorValue::parse(w), cap, epoch)
     {
         report.warnings.push(format!(
             "the stored watermark ({w}) is later than {}: records after it are never fetched. \
@@ -339,7 +339,7 @@ async fn prepare<'a>(
         drift,
         writer,
         quarantine: None,
-        range: Range::new(watermark.as_deref(), cap),
+        range: Range::new(watermark.as_deref(), cap, epoch),
         tracker: BoundaryTracker::default(),
         mistyped_cursors: 0,
     };
@@ -363,7 +363,7 @@ impl Fetch<'_> {
         report.pages += 1;
         let stamp = Stamp {
             run_id: &ctx.layout.run_id,
-            extracted: Utc::now(),
+            extracted: Timestamp::now(),
         };
         let (mut records, stop) = match &mut self.early {
             Some(g) => g.page(records),
@@ -493,12 +493,19 @@ async fn commit(
         ));
     }
     let cap = cursor_cap(ctx);
+    let epoch = s.incremental.as_ref().and_then(|i| i.epoch);
     if let (n @ 1.., Some(c)) = (range.future(), cap) {
         report.warnings.push(format!(
-            "{n} record(s) have a `{}` value later than {}: they were written but do not \
+            "{n} record(s) have a `{}` value later than {}{}: they were written but do not \
              move the watermark. Raise max_cursor_skew under [source] if these values are real",
             cursor.unwrap_or_default(),
-            cap_text(ctx, c)
+            cap_text(ctx, c),
+            match epoch {
+                // The config, not the value: a timestamp cursor can carry `epoch` too.
+                Some(Epoch::Seconds) => r#", with incremental.epoch = "seconds""#,
+                Some(Epoch::Milliseconds) => r#", with incremental.epoch = "milliseconds""#,
+                None => "",
+            }
         ));
     }
     if let Some(d) = &mut drift {
@@ -544,7 +551,7 @@ async fn commit(
         (Some(min), Some(max)) => Some(CursorRange { min, max }),
         _ => None,
     };
-    if tracker.overflow && !snapshot {
+    if observed.as_ref().is_some_and(|o| tracker.overflow(&o.max)) && !snapshot {
         report.warnings.push(format!(
             "more than {MAX_BOUNDARY} records share the newest `{}` value: the next run writes \
              them again (the views deduplicate them)",
@@ -556,7 +563,7 @@ async fn commit(
         .filter(|_| !snapshot)
         .map(|o| tracker.finish(&o.max))
         .unwrap_or_default();
-    let committed_at = Utc::now();
+    let committed_at = Timestamp::now();
     let mut overlap = None;
     let fresh = State::update(&ctx.store, |state| {
         let entry = state.streams.entry(name.clone()).or_default();
@@ -574,7 +581,8 @@ async fn commit(
             let stored = entry.watermark_for(c).map(CursorValue::parse);
             // A full refresh saw every record: it may lower a watermark
             // that a far-future value pushed past the cap in an earlier run.
-            let reset = ctx.options.full_refresh && stored.as_ref().is_some_and(|w| beyond(w, cap));
+            let reset =
+                ctx.options.full_refresh && stored.as_ref().is_some_and(|w| beyond(w, cap, epoch));
             match stored.map(|w| new.partial_cmp(&w)) {
                 _ if reset => {
                     entry.watermark = Some(obs.max.clone());

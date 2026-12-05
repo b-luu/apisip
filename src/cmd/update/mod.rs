@@ -18,7 +18,7 @@ use std::collections::BTreeMap;
 
 use anyhow::{Context, Result, bail};
 
-use crate::config::{AuthConfig, Config};
+use crate::config::{self, AuthConfig, Config, LegacyDuration};
 use crate::detect::{self, AuthOption, Detection, EnvVar};
 use crate::envfile;
 use crate::prompt::{self, Prompter};
@@ -68,7 +68,8 @@ pub async fn run(ws: &Workspace, o: UpdateOptions) -> Result<bool> {
     }
     let creds = prompt::ask_credentials(&p, &vars, |k| current_value(ws, k))?;
 
-    let merged = apply(&plan.text, &plan.d, &plan.theirs, &r)?;
+    let text = config::rewrite_durations(&plan.text, &plan.legacy)?;
+    let merged = apply(&text, &plan.d, &plan.theirs, &r)?;
     let (merged, new_hosts) = record_new_hosts(&merged, &plan.mine)?;
     for (host, class) in new_hosts {
         match class {
@@ -96,11 +97,15 @@ pub async fn run(ws: &Workspace, o: UpdateOptions) -> Result<bool> {
             "apisip.toml unchanged."
         }
     );
-    if !plan.d.removed.is_empty() {
+    let gone = plan.gone();
+    if !gone.is_empty() {
         println!(
             "Disabled (gone from the spec, data and watermarks kept): {}",
-            plan.d.removed.join(", ")
+            gone.join(", ")
         );
+    }
+    for (name, reason) in &plan.refused {
+        println!("Disabled {name} (data and watermarks kept): {reason}");
     }
     for line in kept {
         println!("{line}");
@@ -112,12 +117,16 @@ pub async fn run(ws: &Workspace, o: UpdateOptions) -> Result<bool> {
 /// files and the auth schemes of the old and new spec.
 struct Plan {
     text: String,
+    /// Durations in the old syntax, rewritten whatever the spec says.
+    legacy: Vec<LegacyDuration>,
     mine: Config,
     base: Config,
     theirs: Config,
     new_spec: Spec,
     det: Detection,
     d: Diff,
+    /// Removed endpoints still in the spec but refused by detection, with why.
+    refused: BTreeMap<String, String>,
     store: Option<Store>,
     schemas: Vec<StreamSchema>,
     spec_change: Option<String>,
@@ -142,13 +151,24 @@ impl Plan {
         let base = Config::parse(&base_text).context("invalid .apisip/baseline.toml")?;
         let old_spec = ws.load_spec(&mine).await.ok();
 
-        let new_spec = match &o.spec {
-            Some(s) => Spec::load(s, &std::env::current_dir()?).await?,
-            None => Spec::load(&mine.source.spec, &ws.dir).await?,
+        let (src, dir) = match &o.spec {
+            Some(s) => (s, std::env::current_dir()?),
+            None => (&mine.source.spec, ws.dir.clone()),
         };
+        let pins = crate::http::address::spec_pins(src, &mine.source)?;
+        let new_spec = Spec::load(src, &dir, &pins).await?;
         let det = detect::detect(&new_spec);
         let theirs = det.baseline(&mine.source);
         let d = diff(&base, &theirs, &mine);
+        let refused = d
+            .removed
+            .iter()
+            .filter_map(|name| {
+                let path = &base.streams.iter().find(|s| &s.name == name)?.path;
+                let skip = det.skipped.iter().find(|s| &s.path == path)?;
+                Some((name.clone(), super::printable(&skip.reason)))
+            })
+            .collect();
 
         let store = super::open_existing_store(ws, &mine);
         let undeclared = match &store {
@@ -163,6 +183,7 @@ impl Plan {
             .is_some_and(|old| auth_names(old) != auth_names(&det.auth));
 
         Ok(Plan {
+            legacy: config::legacy_durations(&text),
             text,
             mine,
             base,
@@ -170,6 +191,7 @@ impl Plan {
             new_spec,
             det,
             d,
+            refused,
             store,
             schemas,
             spec_change,
@@ -181,17 +203,36 @@ impl Plan {
     async fn print(&self) {
         print_diff(
             &self.d,
+            &self.gone(),
+            &self.refused,
             &self.schemas,
             self.auth_changed
                 .then_some((&self.old_auth, &self.det.auth)),
         );
+        for l in &self.legacy {
+            println!(
+                "{}: {:?} -> {:?} (old duration syntax: rewriting)",
+                l.key, l.old, l.new
+            );
+        }
         if let Some(store) = &self.store {
             print_drift(store, &self.mine, &self.new_spec).await;
         }
     }
 
+    /// The removed endpoints that are really gone from the spec.
+    fn gone(&self) -> Vec<&str> {
+        self.d
+            .removed
+            .iter()
+            .filter(|n| !self.refused.contains_key(*n))
+            .map(String::as_str)
+            .collect()
+    }
+
     fn changed(&self) -> bool {
         !self.d.is_empty()
+            || !self.legacy.is_empty()
             || self.schemas.iter().any(StreamSchema::changed)
             || self.auth_changed
             || self.spec_change.is_some()
@@ -401,12 +442,12 @@ impl Plan {
                 let (f, shape) = &s.undeclared[*i];
                 schema_merge::adopt(&mut out, f, shape);
             }
-            let not_taken: Vec<&str> = s
+            let not_taken: Vec<String> = s
                 .changes
                 .iter()
                 .zip(take)
                 .filter(|(c, t)| c.kind != Kind::AlreadyApplied && !**t)
-                .map(|(c, _)| c.field.as_str())
+                .map(|(c, _)| super::printable(&c.field))
                 .collect();
             if !not_taken.is_empty() {
                 kept.push(format!(

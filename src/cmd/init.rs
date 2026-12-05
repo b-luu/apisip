@@ -35,7 +35,7 @@ pub async fn run(ws: &Workspace, o: InitOptions) -> Result<()> {
     }
     let p = Prompter::new(o.yes)?;
     let cwd = std::env::current_dir()?;
-    let spec = Spec::load(&o.spec, &cwd).await?;
+    let spec = Spec::load(&o.spec, &cwd, &[]).await?;
     let det = detect::detect(&spec);
     eprintln!(
         "Read \"{}\": {} data endpoint(s) found, {} skipped.",
@@ -190,7 +190,7 @@ pub async fn run(ws: &Workspace, o: InitOptions) -> Result<()> {
                     "{} ({} calls per {})",
                     t.plan.as_deref().unwrap_or("?"),
                     t.limit.max_calls,
-                    humantime::format_duration(t.limit.period)
+                    crate::config::format_duration(t.limit.period)
                 )
             })
             .collect();
@@ -255,6 +255,9 @@ pub async fn run(ws: &Workspace, o: InitOptions) -> Result<()> {
         &auth_vars,
     )?;
     print_summary(ws, &spec, &det, &config, &auth_vars, &env_updates);
+    for w in super::shadow_warnings(ws) {
+        eprintln!("{w}");
+    }
     Ok(())
 }
 
@@ -468,7 +471,7 @@ fn print_summary(
         Some(r) => println!(
             "\nRate limit: {} calls per {}.",
             r.max_calls,
-            humantime::format_duration(r.period)
+            crate::config::format_duration(r.period)
         ),
         None => {
             println!();
@@ -493,7 +496,7 @@ fn stream_names(streams: &[StreamConfig]) -> String {
 }
 
 /// Empty -> the default; a path -> `file://<path>`; URLs unchanged.
-pub fn normalize_destination(input: &str) -> String {
+pub(crate) fn normalize_destination(input: &str) -> String {
     let t = input.trim();
     if t.is_empty() {
         return crate::config::DEFAULT_DESTINATION.into();
