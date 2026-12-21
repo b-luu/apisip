@@ -19,6 +19,18 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
   run sees mostly values of another kind than the stored watermark, the kind
   order now decides which watermark is kept.
 
+## [0.4.3](https://github.com/b-luu/apisip/compare/v0.4.2...v0.4.3) - 2026-12-21
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.2](https://github.com/b-luu/apisip/compare/v0.4.1...v0.4.2) - 2026-12-02
+
+### Other
+
+- update Cargo.lock dependencies
+
 ## [0.4.1](https://github.com/b-luu/apisip/compare/v0.4.0...v0.4.1) - 2026-11-18
 
 ### Fixed
