@@ -4,7 +4,6 @@
 #![cfg(debug_assertions)]
 
 use apisip::cmd::run::{RunOptions, run};
-use apisip::state::{Manifest, State};
 use apisip::workspace::Workspace;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -76,7 +75,7 @@ fn lines(files: &[String]) -> usize {
         .sum()
 }
 
-async fn state(dir: &std::path::Path) -> State {
+fn state(dir: &std::path::Path) -> Value {
     serde_json::from_slice(&std::fs::read(dir.join("out/_apisip/state.json")).unwrap()).unwrap()
 }
 
@@ -145,9 +144,9 @@ primary_key = "id"
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     let files = data_files(dir);
     assert_eq!(lines(&files), 2);
-    let st = state(dir).await;
+    let st = state(dir);
     assert_eq!(
-        st.streams["users"].watermark.as_deref(),
+        st["streams"]["users"]["watermark"].as_str(),
         Some("2026-01-02T00:00:00Z")
     );
     let first: Value = serde_json::from_str(
@@ -178,7 +177,7 @@ primary_key = "id"
     assert_eq!(data_files(dir), files);
     assert_eq!(lines(&data_files(dir)), 2);
     assert_eq!(
-        state(dir).await.streams["users"].watermark.as_deref(),
+        state(dir)["streams"]["users"]["watermark"].as_str(),
         Some("2026-01-02T00:00:00Z")
     );
     assert!(
@@ -191,20 +190,23 @@ primary_key = "id"
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     assert_eq!(data_files(dir).len(), 1);
     assert_eq!(lines(&data_files(dir)), 3);
-    let st = state(dir).await;
+    let st = state(dir);
     assert_eq!(
-        st.streams["users"].watermark.as_deref(),
+        st["streams"]["users"]["watermark"].as_str(),
         Some("2026-01-03T00:00:00Z")
     );
-    let run_id = st.streams["users"].last_run_id.clone().unwrap();
-    let m: Manifest = serde_json::from_slice(
-        &std::fs::read(dir.join("out").join(Manifest::path(&run_id))).unwrap(),
+    let run_id = st["streams"]["users"]["last_run_id"].as_str().unwrap();
+    let m: Value = serde_json::from_slice(
+        &std::fs::read(dir.join(format!("out/_apisip/runs/{run_id}.json"))).unwrap(),
     )
     .unwrap();
-    let r = &m.streams["users"];
-    assert_eq!(r.requested_from.as_deref(), Some("2026-01-02T00:00:00Z"));
-    assert_eq!(r.unchanged, 1);
-    assert!(r.overlap.is_none(), "an equal boundary is not an overlap");
+    let r = &m["streams"]["users"];
+    assert_eq!(r["requested_from"].as_str(), Some("2026-01-02T00:00:00Z"));
+    assert_eq!(r["unchanged"], 1);
+    assert!(
+        r.get("overlap").is_none(),
+        "an equal boundary is not an overlap"
+    );
 
     // A full refresh re-reads old records: the manifest flags the overlap.
     assert!(
@@ -218,15 +220,15 @@ primary_key = "id"
         .await
         .unwrap()
     );
-    let st = state(dir).await;
-    let run_id = st.streams["users"].last_run_id.clone().unwrap();
-    let m: Manifest = serde_json::from_slice(
-        &std::fs::read(dir.join("out").join(Manifest::path(&run_id))).unwrap(),
+    let st = state(dir);
+    let run_id = st["streams"]["users"]["last_run_id"].as_str().unwrap();
+    let m: Value = serde_json::from_slice(
+        &std::fs::read(dir.join(format!("out/_apisip/runs/{run_id}.json"))).unwrap(),
     )
     .unwrap();
-    assert!(m.streams["users"].overlap.is_some());
+    assert!(m["streams"]["users"]["overlap"].is_object());
     assert_eq!(
-        st.streams["users"].watermark.as_deref(),
+        st["streams"]["users"]["watermark"].as_str(),
         Some("2026-01-03T00:00:00Z"),
         "the watermark never moves back"
     );
