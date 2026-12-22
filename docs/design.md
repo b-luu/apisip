@@ -102,12 +102,16 @@ In every case the runtime also adapts to live headers.
 
 Delivery is **at least once**. The comparison against the watermark is inclusive (`≥`), because losing a record at the boundary is worse than repeating one: the cursor is compared at the precision the API returns, often the second, and a record updated in the watermark's second, or a bulk update stamped with one second, would be lost by a strict comparison. Integer cursors compare exactly across the whole `i64` and `u64` range, so snowflake ids and nanosecond epochs above 2^53 never round onto their neighbours; other numbers compare as doubles.
 
+Mixed cursor values compare by kind first (timestamp, number, text). A stream
+uses the watermark's kind when it has one, and tracks boundary fingerprints
+separately by kind so a stray value cannot displace the committed boundary.
+
 - **Unchanged boundary records are skipped.** At each commit, the stream state stores `boundary`: the 64-bit FNV-1a fingerprints of the written records whose cursor equals the new watermark. A fingerprint hashes the record with keys sorted recursively, without the `_apisip_*` fields. FNV-1a is written inline and is stable across Rust versions. On the next run, a record whose cursor equals the watermark and whose fingerprint is in the set counts as `unchanged` and is not written. A changed or new record at that cursor is kept, so a run where nothing changed writes nothing.
 - **Cap:** above 10,000 boundary records the set is not stored; the run keeps the duplicates and warns.
 - **Scope:** filter and early-stop streams. `--full-refresh` ignores the set as it ignores the watermark.
 - **Limit:** in filter mode the API applies `since` itself. If it treats it as exclusive, a record in the watermark's second can still be missed. A `lookback` window is on the roadmap.
 
-**Far-future cursors.** A timestamp cursor later than the run start plus `[source] max_cursor_skew` (default one day) is written but left out of the watermark, the boundary set and `last_range`, like a cursor of the wrong kind, and the run warns. One such value (bad data, a sentinel date) would otherwise become the watermark, and filter or early-stop mode would never fetch later records. The cap is fixed once per run. One day covers APIs that return local time without an offset, which apisip reads as UTC. Number cursors are not capped: apisip cannot tell epoch seconds from a counter. A stored watermark above the cap, left by an earlier version, gets a warning at the start of the run, and a `--full-refresh` commit replaces it with the observed max: the one case where a watermark moves down.
+**Far-future cursors.** A timestamp cursor later than the run start plus `[source] max_cursor_skew` (default one day) is written but left out of the watermark, the boundary set and `last_range`, like a cursor of the wrong kind, and the run warns. One such value (bad data, a sentinel date) would otherwise become the watermark, and filter or early-stop mode would never fetch later records. The cap is fixed once per run. One day covers APIs that return local time without an offset, which apisip reads as UTC. A number cursor is capped only when its stream sets `incremental.epoch` (`seconds` or `milliseconds`), as `init` does for a cursor the spec marks `format: unix-time`: without it, apisip cannot tell epoch time from a counter. A stored watermark above the cap, left by an earlier version, gets a warning at the start of the run, and a `--full-refresh` commit replaces it with the observed max: the one case where a watermark moves down.
 
 ### Output model: an append-only change log
 
@@ -217,7 +221,7 @@ There is no lock on the destination. A lease on S3 needs an expiry, so a crashed
 
 One crate, a lib plus the `apisip` binary:
 
-- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0.
+- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0. Downloads use the checked addresses when the spec host has a recorded address class, and are limited to 64 MiB and five minutes.
 - **`detect/`:** turns a spec into stream definitions.
   - **Candidates:** `GET` with no required path params, whose success response declares a JSON body. The rest are listed as "skipped: needs parent stream", since child streams are a follow-up.
   - **Records:** the 200 schema is an array, or an object with one array property.
@@ -243,9 +247,9 @@ One crate, a lib plus the `apisip` binary:
 - **`state/`:** the staged commit, the watermarks in `<destination>/_apisip/state.json`, and the run manifests in `_apisip/runs/<run_id>.json`.
 - **`views/`:** generation of the current-state and history SQL files.
 - **`cmd/update.rs`, `cmd/schema_merge.rs`:** the spec diff, the three-way merges against `.apisip/baseline.toml` and `.apisip/schemas/`, and in-place edits with `toml_edit`.
-- **`cmd/inspect.rs`, `cmd/replay.rs`:** read the destination's state, manifests and quarantine; replay commits through the same staged path as `run`.
+- **`cmd/inspect.rs`, `cmd/replay.rs`:** read the destination's state, manifests and quarantine. Inspect shows page counts from the run manifests. Replay commits through the same staged path as `run`.
 
-Main crates: `tokio`, `reqwest` (rustls), `serde`, `serde_json`, `serde-saphyr` (reads YAML specs), `toml`, `toml_edit`, `clap`, `inquire`, `dotenvy`, `object_store` (aws), `arrow`, `parquet` (async, object_store), `futures`, `async-stream`, `tracing`, `anyhow`, `chrono`, `url`, `rand`. Dev crates: `wiremock`, `tempfile`, `assert_cmd`, `rexpect`.
+Main crates: `tokio`, `reqwest` (rustls), `serde`, `serde_json`, `serde-saphyr` (reads YAML specs), `toml`, `toml_edit`, `clap`, `inquire`, `dotenvy`, `object_store` (aws), `arrow`, `parquet` (async, object_store), `futures`, `async-stream`, `tracing`, `anyhow`, `jiff`, `url`, `rand`. Dev crates: `wiremock`, `tempfile`, `assert_cmd`, `rexpect`.
 
 ## Repo setup
 

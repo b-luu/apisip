@@ -3,6 +3,7 @@
 //! The spec is kept as a plain `serde_json::Value`: one walker covers every
 //! version, and unknown vendor extensions survive untouched.
 
+use std::net::SocketAddr;
 use std::path::Path;
 use std::time::Duration;
 
@@ -35,6 +36,7 @@ pub struct Operation<'a> {
 }
 
 impl<'a> Operation<'a> {
+    #[cfg(test)]
     pub fn param(&self, name: &str) -> Option<&'a Value> {
         self.params
             .iter()
@@ -61,10 +63,15 @@ const SPEC_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest spec download, body included, as for one API request.
 const SPEC_TIMEOUT: Duration = Duration::from_secs(300);
 
-/// Fetches a spec from a URL, or reads it from a file relative to `base_dir`.
-pub async fn fetch_text(src: &str, base_dir: &Path) -> Result<String> {
+/// Fetches a spec from a URL, connecting to the addresses in `pins` for their
+/// hosts, or reads it from a file relative to `base_dir`.
+pub async fn fetch_text(
+    src: &str,
+    base_dir: &Path,
+    pins: &[(String, Vec<SocketAddr>)],
+) -> Result<String> {
     if src.starts_with("http://") || src.starts_with("https://") {
-        fetch_url(src, SPEC_MAX_BYTES, SPEC_TIMEOUT).await
+        fetch_url(src, pins, SPEC_MAX_BYTES, SPEC_TIMEOUT).await
     } else {
         let path = src.strip_prefix("file://").unwrap_or(src);
         let path = base_dir.join(path);
@@ -72,22 +79,40 @@ pub async fn fetch_text(src: &str, base_dir: &Path) -> Result<String> {
     }
 }
 
-async fn fetch_url(src: &str, limit: u64, timeout: Duration) -> Result<String> {
+async fn fetch_url(
+    src: &str,
+    pins: &[(String, Vec<SocketAddr>)],
+    limit: u64,
+    timeout: Duration,
+) -> Result<String> {
+    let url = reqwest::Url::parse(src).context("invalid spec URL")?;
+    // A signed spec URL may carry credentials under arbitrary query keys.
+    let mut display_url = url.clone();
+    let _ = display_url.set_username("");
+    let _ = display_url.set_password(None);
+    display_url.set_query(None);
+    display_url.set_fragment(None);
+    let shown = crate::http::masked_url(&display_url, &[]);
     let download = async {
-        let resp = reqwest::Client::builder()
+        let mut builder = reqwest::Client::builder();
+        for (host, addrs) in pins {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let resp = builder
             .user_agent(concat!("apisip/", env!("CARGO_PKG_VERSION")))
             .build()?
-            .get(src)
+            .get(url)
             .header(
                 "accept",
                 "application/json, application/yaml;q=0.9, */*;q=0.5",
             )
             .send()
             .await
-            .with_context(|| format!("fetching spec {src}"))?;
+            .map_err(reqwest::Error::without_url)
+            .with_context(|| format!("fetching spec {shown}"))?;
         let status = resp.status();
         if !status.is_success() {
-            bail!("fetching spec {src}: HTTP {status}");
+            bail!("fetching spec {shown}: HTTP {status}");
         }
         let hint = format!(
             "over the {} MiB limit for a spec download: save the spec to a file and pass its path",
@@ -95,13 +120,13 @@ async fn fetch_url(src: &str, limit: u64, timeout: Duration) -> Result<String> {
         );
         let body = crate::http::read_limited(resp, limit, &hint)
             .await
-            .with_context(|| format!("fetching spec {src}"))?;
+            .with_context(|| format!("fetching spec {shown}"))?;
         Ok(String::from_utf8_lossy(&body).into_owned())
     };
     match tokio::time::timeout(timeout, download).await {
         Ok(text) => text,
         Err(_) => bail!(
-            "fetching spec {src}: no complete answer after {timeout:?}: save the spec to a file \
+            "fetching spec {shown}: no complete answer after {timeout:?}: save the spec to a file \
              and pass its path"
         ),
     }
@@ -134,8 +159,12 @@ fn yaml_options() -> serde_saphyr::Options {
 }
 
 impl Spec {
-    pub async fn load(src: &str, base_dir: &Path) -> Result<Spec> {
-        let text = fetch_text(src, base_dir).await?;
+    pub async fn load(
+        src: &str,
+        base_dir: &Path,
+        pins: &[(String, Vec<SocketAddr>)],
+    ) -> Result<Spec> {
+        let text = fetch_text(src, base_dir, pins).await?;
         Spec::parse(&text, src)
     }
 
@@ -200,6 +229,7 @@ impl Spec {
 
     /// Returns a deep copy of a schema with every local `$ref` inlined and
     /// `allOf` merged. A recursive ref is replaced by an empty (free-form) schema.
+    #[cfg(test)]
     pub fn inline(&self, v: &Value) -> Value {
         self.inline_bounded(v).0
     }
@@ -1012,6 +1042,26 @@ mod tests {
         assert!(Spec::parse("<html>", "x").is_err());
     }
 
+    #[tokio::test]
+    async fn a_spec_url_is_fetched_from_the_pinned_address() {
+        use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
+        let server = MockServer::start().await;
+        Mock::given(method("GET"))
+            .respond_with(ResponseTemplate::new(200).set_body_string(
+                r#"{"openapi": "3.0.0", "info": {"title": "t", "version": "1"}, "paths": {}}"#,
+            ))
+            .mount(&server)
+            .await;
+        // `.invalid` never resolves through the system, so the request reaches
+        // the server only through the pinned address.
+        let url = format!(
+            "http://spec.invalid:{}/openapi.json",
+            server.address().port()
+        );
+        let pins = [("spec.invalid".to_string(), vec![*server.address()])];
+        Spec::load(&url, Path::new("."), &pins).await.unwrap();
+    }
+
     async fn spec_server(body: Vec<u8>, delay: Duration) -> wiremock::MockServer {
         use wiremock::{Mock, MockServer, ResponseTemplate, matchers::method};
         let server = MockServer::start().await;
@@ -1026,28 +1076,42 @@ mod tests {
         server
     }
 
+    async fn fetch_pinned_spec(
+        server: &wiremock::MockServer,
+        limit: u64,
+        timeout: Duration,
+    ) -> Result<String> {
+        let url = format!(
+            "http://demo-user:demo-pass@spec.invalid:{}/openapi.json?token=demo-token",
+            server.address().port()
+        );
+        let pins = [("spec.invalid".to_string(), vec![*server.address()])];
+        fetch_url(&url, &pins, limit, timeout).await
+    }
+
     #[tokio::test]
-    async fn a_spec_download_is_capped_in_size() {
+    async fn a_pinned_spec_download_is_capped_in_size() {
         const MIB: usize = 1024 * 1024;
         let server = spec_server(vec![b' '; MIB], Duration::ZERO).await;
-        let url = format!("{}/openapi.json", server.uri());
         assert_eq!(
-            fetch_url(&url, MIB as u64, SPEC_TIMEOUT)
+            fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT)
                 .await
-                .unwrap()
+                .expect("pinned spec must download at the size limit")
                 .len(),
             MIB
         );
         let server = spec_server(vec![b' '; MIB + 1], Duration::ZERO).await;
-        let url = format!("{}/openapi.json", server.uri());
-        let err = format!(
-            "{:#}",
-            fetch_url(&url, MIB as u64, SPEC_TIMEOUT).await.unwrap_err()
-        );
-        assert!(err.contains(&format!("fetching spec {url}")), "{err}");
+        let Err(err) = fetch_pinned_spec(&server, MIB as u64, SPEC_TIMEOUT).await else {
+            panic!("oversized pinned spec must be refused");
+        };
+        let err = format!("{err:#}");
         assert!(
             err.contains("over the 1 MiB limit for a spec download"),
             "{err}"
+        );
+        assert!(
+            !err.contains("demo-user") && !err.contains("demo-pass") && !err.contains("demo-token"),
+            "spec size error exposed URL credentials"
         );
     }
 
@@ -1057,22 +1121,23 @@ mod tests {
         let size = 16 * 1024 * 1024;
         let server = spec_server(vec![b' '; size], Duration::ZERO).await;
         let url = format!("{}/openapi.json", server.uri());
-        assert_eq!(fetch_text(&url, Path::new(".")).await.unwrap().len(), size);
+        assert_eq!(
+            fetch_text(&url, Path::new("."), &[]).await.unwrap().len(),
+            size
+        );
     }
 
     #[tokio::test]
-    async fn a_spec_download_is_capped_in_time() {
-        let server = spec_server(b"{}".to_vec(), Duration::from_secs(5)).await;
-        let url = format!("{}/openapi.json", server.uri());
-        let err = fetch_url(&url, SPEC_MAX_BYTES, Duration::from_millis(100))
+    async fn a_pinned_spec_download_is_capped_in_time() {
+        let server = spec_server(b"{}".to_vec(), Duration::from_secs(1)).await;
+        let err = fetch_pinned_spec(&server, SPEC_MAX_BYTES, Duration::from_millis(100))
             .await
-            .unwrap_err()
+            .expect_err("slow pinned spec must time out")
             .to_string();
+        assert!(err.contains("no complete answer after 100ms"), "{err}");
         assert!(
-            err.contains(&format!(
-                "fetching spec {url}: no complete answer after 100ms"
-            )),
-            "{err}"
+            !err.contains("demo-user") && !err.contains("demo-pass") && !err.contains("demo-token"),
+            "spec timeout error exposed URL credentials"
         );
     }
 }
