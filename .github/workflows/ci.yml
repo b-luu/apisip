@@ -108,10 +108,16 @@ jobs:
           tool: cargo-machete
       - run: cargo machete
 
-  mutants:
-    name: mutants
+  # A large diff has hundreds of mutants: split them over parallel shards so
+  # each one fits in the timeout.
+  mutants-shard:
+    name: mutants shard ${{ matrix.shard }}
     runs-on: ubuntu-latest
     timeout-minutes: 90
+    strategy:
+      fail-fast: false
+      matrix:
+        shard: [0, 1, 2, 3, 4, 5, 6, 7]
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1 # v7.0.1
         with:
@@ -129,16 +135,30 @@ jobs:
         if: github.event_name == 'pull_request'
         env:
           APISIP_REQUIRE_DUCKDB: "1"
+          SHARD: ${{ matrix.shard }}
         run: |
           # HEAD is the merge commit: its first-parent diff is exactly the PR.
           git diff HEAD^1 HEAD > "$RUNNER_TEMP/pr.diff"
-          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --cargo-arg=--locked -j 2
+          cargo mutants --in-diff "$RUNNER_TEMP/pr.diff" --cargo-arg=--locked -j 2 --shard "$SHARD/8"
       - name: Upload the mutants report
         if: failure()
         uses: actions/upload-artifact@cf430e030ddbb5b0abf93d22962f4752f3646cd9 # v7.0.2
         with:
-          name: mutants-out
+          name: mutants-out-${{ matrix.shard }}
           path: mutants.out
+
+  # The ruleset requires a check named `mutants`: it passes only when every
+  # shard passed.
+  mutants:
+    name: mutants
+    needs: mutants-shard
+    if: always()
+    runs-on: ubuntu-latest
+    timeout-minutes: 5
+    steps:
+      - env:
+          RESULT: ${{ needs.mutants-shard.result }}
+        run: test "$RESULT" = success
 
   coverage:
     name: coverage
