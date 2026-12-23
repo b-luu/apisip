@@ -1,7 +1,8 @@
 //! The address class of the configured hosts. `init` records whether each
 //! host name resolves to a public, private, loopback or link-local address.
 //! `run` and `check` resolve it once, refuse a class that changed, and
-//! connect only to the addresses they checked.
+//! connect only to the addresses they checked. `update` does the same for
+//! the host it downloads the spec from.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
@@ -10,6 +11,7 @@ use anyhow::{Context, Result, bail};
 use url::Host;
 
 use crate::auth::resolve_token_url;
+use crate::cmd::printable;
 use crate::config::{AddressClass, AuthConfig, Source};
 
 pub fn classify(ip: IpAddr) -> AddressClass {
@@ -58,6 +60,17 @@ pub fn classify(ip: IpAddr) -> AddressClass {
 /// change, and so are hosts written with `${VAR}`, so that the value from the
 /// environment is never written to `apisip.toml`.
 fn host_names(source: &Source) -> Result<Vec<String>> {
+    Ok(domain_hosts(source)?
+        .into_iter()
+        .filter(|(_, var)| !var)
+        .map(|(h, _)| h)
+        .collect())
+}
+
+/// Each host name `source` connects to, with whether it is written with
+/// `${VAR}`. IP literals are left out, except those from a `${VAR}`, which
+/// only `unused` reads, so that it never shows them.
+fn domain_hosts(source: &Source) -> Result<Vec<(String, bool)>> {
     let mut urls = vec![(
         source.base_url.as_str(),
         super::parse_base(&source.base_url)?,
@@ -81,22 +94,104 @@ fn host_names(source: &Source) -> Result<Vec<String>> {
             urls.push((raw, url));
         }
     }
-    let mut hosts = Vec::new();
+    let mut hosts: Vec<(String, bool)> = Vec::new();
     for (raw, url) in urls {
-        if let Some(Host::Domain(d)) = url.host()
-            && !authority(raw).contains("${")
-            && !hosts.iter().any(|h| h == d)
-        {
-            hosts.push(d.to_string());
+        let var = authority(raw).contains("${");
+        let host = match url.host() {
+            Some(Host::Domain(d)) => d.to_string(),
+            Some(Host::Ipv4(ip)) if var => ip.to_string(),
+            Some(Host::Ipv6(ip)) if var => ip.to_string(),
+            _ => continue,
+        };
+        if !hosts.iter().any(|(h, v)| *h == host && *v == var) {
+            hosts.push((host, var));
         }
     }
     Ok(hosts)
 }
 
+/// The host name the spec is downloaded from, when `spec` is a URL with one.
+fn spec_host(spec: &str) -> Option<String> {
+    if !spec.starts_with("http://") && !spec.starts_with("https://") {
+        return None;
+    }
+    match url::Url::parse(spec).ok()?.host()? {
+        Host::Domain(d) => Some(d.to_string()),
+        _ => None,
+    }
+}
+
+/// `host_names` plus the spec URL host: every host name whose class
+/// `address_class` records.
+fn recorded_hosts(source: &Source) -> Result<Vec<String>> {
+    let mut hosts = host_names(source)?;
+    if let Some(h) = spec_host(&source.spec)
+        && !hosts.contains(&h)
+    {
+        hosts.push(h);
+    }
+    Ok(hosts)
+}
+
+/// A warning for each `address_class` entry that no check reads, with the
+/// reason. `hosts` is what `domain_hosts` returns.
+fn unused(source: &Source, hosts: &[(String, bool)]) -> Vec<String> {
+    let spec = spec_host(&source.spec);
+    let mut out = Vec::new();
+    for key in source.address_class.keys() {
+        let ip = key
+            .trim_start_matches('[')
+            .trim_end_matches(']')
+            .parse::<IpAddr>()
+            .ok();
+        let names = |var: bool| {
+            hosts.iter().any(|(h, v)| {
+                *v == var && (key.eq_ignore_ascii_case(h) || ip.is_some() && h.parse().ok() == ip)
+            })
+        };
+        if names(false) || spec.as_ref().is_some_and(|h| key.eq_ignore_ascii_case(h)) {
+            continue;
+        }
+        out.push(if names(true) {
+            // The key is the value of a `${VAR}`, so it is not shown.
+            "warning: an entry of address_class under [source] is never checked: it names \
+             a host written with ${VAR} in base_url or token_url, and apisip checks only \
+             hosts written out in apisip.toml"
+                .to_string()
+        } else if ip.is_some() {
+            format!(
+                "warning: the \"{key}\" entry of address_class under [source] is never \
+                 checked: it is an IP address, whose class cannot change"
+            )
+        } else {
+            // The key comes from apisip.toml and may hold a terminal escape.
+            let key = printable(key);
+            format!(
+                "warning: the \"{key}\" entry of address_class under [source] is never \
+                 checked: it does not match the base_url, token_url or spec URL host; \
+                 fix the host name or remove the entry"
+            )
+        });
+    }
+    out
+}
+
 /// The `host:port` part of a URL as written, before any `${VAR}` is filled.
+/// When the text before the first `://` is not a scheme, that `://` sits in
+/// the path or query, or a `${VAR}` supplies the scheme, so the whole URL is
+/// returned: any `${VAR}` in it may then supply the host.
 fn authority(raw: &str) -> &str {
-    let rest = raw.split_once("://").map_or(raw, |(_, r)| r);
-    rest.split(['/', '?', '#']).next().unwrap_or_default()
+    match raw.split_once("://") {
+        Some((scheme, rest))
+            if scheme.starts_with(|c: char| c.is_ascii_alphabetic())
+                && scheme
+                    .chars()
+                    .all(|c| c.is_ascii_alphanumeric() || "+-.".contains(c)) =>
+        {
+            rest.split(['/', '?', '#']).next().unwrap_or_default()
+        }
+        _ => raw,
+    }
 }
 
 #[cfg(test)]
@@ -134,7 +229,7 @@ fn class_of(addrs: &[SocketAddr]) -> Option<AddressClass> {
 /// resolves to addresses of several classes, is left out.
 pub fn record(source: &Source) -> BTreeMap<String, AddressClass> {
     let mut out = BTreeMap::new();
-    for host in host_names(source).unwrap_or_default() {
+    for host in recorded_hosts(source).unwrap_or_default() {
         if let Some(class) = lookup(&host).ok().and_then(|a| class_of(&a)) {
             out.insert(host, class);
         }
@@ -166,16 +261,27 @@ fn hosts_as_written(source: &Source) -> (Vec<String>, Unreadable) {
     let (mut hosts, mut unreadable) = (Vec::<String>::new(), Vec::new());
     for (key, raw) in urls {
         let filled = crate::config::interpolate(raw);
+        // A `://` after a `/`, `?` or `#`, as in `?next=http://…`, is no scheme.
+        let scheme = raw
+            .split_once("://")
+            .map(|(scheme, _)| scheme)
+            .filter(|s| !s.contains(['/', '?', '#']));
         // A relative `token_url` names the `base_url` host, already counted.
         let relative = key == "token_url"
             && match &filled {
                 Ok(f) => !f.starts_with("http"),
-                // A `://` after a `/`, `?` or `#`, as in `?next=http://…`, is no scheme.
-                Err(_) => !raw
-                    .find("://")
-                    .is_some_and(|i| !raw[..i].contains(['/', '?', '#'])),
+                Err(_) => scheme.is_none(),
             };
-        if relative || authority(raw).contains("${") {
+        if relative {
+            continue;
+        }
+        if authority(raw).contains("${") {
+            // A variable in the scheme can hide the host from the checks.
+            if scheme.is_some_and(|s| s.contains("${"))
+                && let Err(e) = filled
+            {
+                unreadable.push((key, format!("{e:#}")));
+            }
             continue;
         }
         let url = url::Url::parse(raw)
@@ -190,6 +296,11 @@ fn hosts_as_written(source: &Source) -> (Vec<String>, Unreadable) {
             }
             Err(e) => unreadable.push((key, format!("{e:#}"))),
         }
+    }
+    if let Some(host) = spec_host(&source.spec)
+        && !hosts.contains(&host)
+    {
+        hosts.push(host);
     }
     (hosts, unreadable)
 }
@@ -225,14 +336,14 @@ pub fn new_hosts(source: &Source, before: &Source) -> NewHosts {
 /// The checked addresses of each recorded host, for the client to connect to.
 /// Fails when a host now resolves to an address of another class.
 pub fn pinned(source: &Source) -> Result<Vec<(String, Vec<SocketAddr>)>> {
+    let hosts = domain_hosts(source)?;
+    for warning in unused(source, &hosts) {
+        eprintln!("{warning}");
+    }
     let mut out = Vec::new();
-    for host in host_names(source)? {
+    for (host, _) in hosts.into_iter().filter(|(_, var)| !var) {
         let Some(want) = recorded(source, &host) else {
-            eprintln!(
-                "warning: apisip.toml records no address class for {host}, so a DNS change \
-                 to an internal address goes unnoticed: add it to address_class under \
-                 [source], or re-run `apisip init`"
-            );
+            warn_unrecorded(&host);
             continue;
         };
         let addrs = lookup(&host)?;
@@ -240,6 +351,34 @@ pub fn pinned(source: &Source) -> Result<Vec<(String, Vec<SocketAddr>)>> {
         out.push((host, addrs));
     }
     Ok(out)
+}
+
+/// The checked addresses of the host `spec` is downloaded from, when
+/// `address_class` records it. Fails when it now resolves to another class.
+/// An unrecorded host gets a warning, unless `source` does not name it:
+/// `update --spec` then records it, as `init` does.
+pub fn spec_pins(spec: &str, source: &Source) -> Result<Vec<(String, Vec<SocketAddr>)>> {
+    let Some(host) = spec_host(spec) else {
+        return Ok(vec![]);
+    };
+    let Some(want) = recorded(source, &host) else {
+        // A host `source` does not name yet is recorded by `update`.
+        if recorded_hosts(source).unwrap_or_default().contains(&host) {
+            warn_unrecorded(&host);
+        }
+        return Ok(vec![]);
+    };
+    let addrs = lookup(&host)?;
+    check(&host, want, &addrs)?;
+    Ok(vec![(host, addrs)])
+}
+
+fn warn_unrecorded(host: &str) {
+    eprintln!(
+        "warning: apisip.toml records no address class for {host}, so a DNS change \
+         to an internal address goes unnoticed: add it to address_class under \
+         [source], or re-run `apisip init`"
+    );
 }
 
 fn check(host: &str, want: AddressClass, addrs: &[SocketAddr]) -> Result<()> {
@@ -335,6 +474,19 @@ mod tests {
         assert!(names("http://127.0.0.1:8080", None).is_empty());
         assert!(names("http://[::1]:8080", Some("http://10.0.0.1/token")).is_empty());
         assert!(names("https://${APISIP_ADDR_TEST_HOST}.example.test", None).is_empty());
+        assert!(names("${APISIP_ADDR_TEST_URL}/x?r=http://a.test", None).is_empty());
+        assert!(names("${APISIP_ADDR_TEST_URL}?r=http://a.test", None).is_empty());
+        assert_eq!(
+            names(
+                "https://api.example.test",
+                Some("${APISIP_ADDR_TEST_URL}?r=http://a.test")
+            ),
+            ["api.example.test"]
+        );
+        assert!(names("${APISIP_ADDR_TEST_URL}://a.test", None).is_empty());
+        assert_eq!(authority("https://a.test/x"), "a.test");
+        assert_eq!(authority("://a.test/${X}"), "://a.test/${X}");
+        assert_eq!(authority("1://a.test/${X}"), "1://a.test/${X}");
         assert_eq!(
             names(
                 "https://api.example.test",
@@ -389,6 +541,81 @@ mod tests {
     }
 
     #[test]
+    fn warns_about_address_class_entries_never_checked() {
+        unsafe { std::env::set_var("APISIP_ADDR_TEST_UNUSED", "tenant.example.test") };
+        let mut s = source(
+            "https://API.example.test/v1",
+            Some("https://${APISIP_ADDR_TEST_UNUSED}/token"),
+        );
+        for key in [
+            "api.example.test",
+            "Api.Example.Test",
+            "10.0.0.1",
+            "[::1]",
+            "tenant.example.test",
+            "old.example.test",
+        ] {
+            s.address_class.insert(key.into(), AddressClass::Public);
+        }
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert_eq!(warnings.len(), 4, "{warnings:#?}");
+        assert!(warnings[0].contains("\"10.0.0.1\" entry") && warnings[0].contains("IP address"));
+        assert!(warnings[1].contains("\"[::1]\" entry") && warnings[1].contains("IP address"));
+        assert!(
+            warnings[2].contains("\"old.example.test\" entry")
+                && warnings[2].contains("does not match"),
+            "{}",
+            warnings[2]
+        );
+        assert!(
+            warnings[3].contains("written with ${VAR}"),
+            "{}",
+            warnings[3]
+        );
+        assert!(!warnings[3].contains("tenant"), "{}", warnings[3]);
+
+        unsafe { std::env::set_var("APISIP_ADDR_TEST_IP", "10.9.8.7") };
+        let mut s = source("http://${APISIP_ADDR_TEST_IP}:8080", None);
+        s.address_class
+            .insert("10.9.8.7".into(), AddressClass::Private);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(!warnings[0].contains("10.9.8.7"), "{}", warnings[0]);
+        assert!(host_names(&s).unwrap().is_empty());
+
+        unsafe { std::env::set_var("APISIP_ADDR_TEST_IP6", "fd00::7") };
+        let mut s = source("http://[${APISIP_ADDR_TEST_IP6}]:8080", None);
+        s.address_class
+            .insert("[FD00:0::7]".into(), AddressClass::Private);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(
+            !warnings[0].to_lowercase().contains("fd00"),
+            "{}",
+            warnings[0]
+        );
+
+        let mut s = source("https://api.example.test", None);
+        s.address_class
+            .insert("[api.example.test]".into(), AddressClass::Public);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(warnings[0].contains("does not match"), "{}", warnings[0]);
+
+        let mut s = source("https://api.example.test", None);
+        s.address_class
+            .insert("old\u{1b}[2J.example.test".into(), AddressClass::Public);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert_eq!(warnings.len(), 1, "{warnings:#?}");
+        assert!(!warnings[0].contains('\u{1b}'), "{:?}", warnings[0]);
+        assert!(
+            warnings[0].contains("\"old [2J.example.test\" entry"),
+            "{:?}",
+            warnings[0]
+        );
+    }
+
+    #[test]
     fn an_unset_token_url_variable_still_records_the_base_url_host() {
         let s = source(
             "http://localhost:1/v1",
@@ -399,6 +626,75 @@ mod tests {
             BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
         );
         assert_eq!(host_names(&s).unwrap(), ["localhost"]);
+    }
+
+    #[test]
+    fn the_spec_host_is_recorded_and_checked_apart_from_run() {
+        let mut s = source("http://127.0.0.1:1/v1", None);
+        s.spec = "http://localhost:1/openapi.json".into();
+        let classes = record(&s);
+        assert_eq!(
+            classes,
+            BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
+        );
+        // `run` and `check` do not download the spec, so they do not check its host.
+        s.address_class = BTreeMap::from([("localhost".to_string(), AddressClass::Public)]);
+        assert!(pinned(&s).unwrap().is_empty());
+        let err = spec_pins(&s.spec, &s).unwrap_err().to_string();
+        assert!(err.contains("records it as public"), "{err}");
+        s.address_class = classes;
+        assert_eq!(spec_pins(&s.spec, &s).unwrap()[0].0, "localhost");
+        assert!(spec_pins("openapi.json", &s).unwrap().is_empty());
+        assert!(
+            spec_pins("http://10.0.0.1/openapi.json", &s)
+                .unwrap()
+                .is_empty()
+        );
+        assert_eq!(
+            spec_host("https://API.example.test/openapi.json").as_deref(),
+            Some("api.example.test")
+        );
+        assert_eq!(spec_host("ftp://api.example.test/openapi.json"), None);
+
+        // `update --spec` with a new host records it, as `init` would.
+        let before = source("http://127.0.0.1:1/v1", None);
+        let mut after = before.clone();
+        after.spec = "http://localhost:1/openapi.json".into();
+        assert_eq!(
+            new_hosts(&after, &before),
+            [("localhost".to_string(), Some(AddressClass::Loopback))]
+        );
+        assert!(new_hosts(&after, &after).is_empty());
+    }
+
+    #[test]
+    fn update_records_the_spec_host_with_an_unreadable_token_url() {
+        let before = source("http://127.0.0.1:1/v1", None);
+        let mut after = source("http://127.0.0.1:1/v1", Some("https://[invalid/token"));
+        after.spec = "http://localhost:1/openapi.json".into();
+        let (_, unreadable) = hosts_as_written(&after);
+        assert_eq!(unreadable.len(), 1);
+        assert_eq!(unreadable[0].0, "token_url");
+        assert_eq!(
+            new_hosts(&after, &before),
+            [("localhost".to_string(), Some(AddressClass::Loopback))],
+            "update must record the spec host despite an unreadable token_url"
+        );
+    }
+
+    #[test]
+    fn a_cross_host_spec_address_class_is_used() {
+        let mut s = source("https://api.example.test/v1", None);
+        s.spec = "https://spec.example.test/openapi.json".into();
+        s.address_class = BTreeMap::from([
+            ("api.example.test".into(), AddressClass::Public),
+            ("SPEC.example.test".into(), AddressClass::Public),
+        ]);
+        let warnings = unused(&s, &domain_hosts(&s).unwrap());
+        assert!(
+            warnings.is_empty(),
+            "unexpected address_class warnings: {warnings:?}"
+        );
     }
 
     #[test]
@@ -422,6 +718,10 @@ mod tests {
         // Relative, or written with a variable: nothing to read.
         assert_eq!(
             read("https://api.example.test", Some("/oauth/${UNSET}")),
+            (vec!["api.example.test".to_string()], vec![])
+        );
+        assert_eq!(
+            read("https://api.example.test", Some("/oauth/token")),
             (vec!["api.example.test".to_string()], vec![])
         );
         for t in [

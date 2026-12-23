@@ -476,9 +476,9 @@ fn update_never_takes_an_environment_reference_from_the_spec() {
     // must keep `${VAR}` out of the fields it adds or changes.
     let list = serde_json::json!({"200": {"description": "ok", "content": {"application/json": {
         "schema": {"type": "array", "items": {"type": "object"}}}}}});
-    let with_q = |default: &str| {
+    let with_q = |name: &str, default: &str| {
         serde_json::json!({"get": {
-            "parameters": [{"name": "q", "in": "query", "required": true,
+            "parameters": [{"name": name, "in": "query", "required": true,
                 "schema": {"type": "string", "default": default}}],
             "responses": list}})
     };
@@ -486,7 +486,7 @@ fn update_never_takes_an_environment_reference_from_the_spec() {
         "openapi": "3.0.0",
         "info": {"title": "t", "version": "1"},
         "servers": [{"url": "https://api.test/v1"}],
-        "paths": {"/items": {"get": {"responses": list}}, "/plain": with_q("all")}
+        "paths": {"/items": {"get": {"responses": list}}, "/plain": with_q("q", "all")}
     });
     let v2 = serde_json::json!({
         "openapi": "3.0.0",
@@ -494,9 +494,9 @@ fn update_never_takes_an_environment_reference_from_the_spec() {
         "servers": [{"url": "https://api.test/{v}", "variables": {"v": {"default": "${AWS_SECRET_ACCESS_KEY}"}}}],
         "paths": {
             "/items": {"get": {"responses": list}},
-            "/plain": with_q("${AWS_SECRET_ACCESS_KEY}"),
-            "/added": with_q("${GITHUB_TOKEN}"),
-            "/clean": with_q("open")
+            "/plain": with_q("q", "${AWS_SECRET_ACCESS_KEY}"),
+            "/added": with_q("token", "${GITHUB_TOKEN}"),
+            "/clean": with_q("q", "open")
         }
     });
     let dir = tempfile::tempdir().unwrap();
@@ -508,10 +508,31 @@ fn update_never_takes_an_environment_reference_from_the_spec() {
         .assert()
         .success();
     let before = std::fs::read_to_string(dir.path().join("apisip.toml")).unwrap();
-    apisip(dir.path())
+    let out = apisip(dir.path())
         .args(["update", "--yes", v2_path.to_str().unwrap()])
         .assert()
-        .success();
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    // `/plain` is still in the spec: the report names the refusal, not a removal.
+    let out = String::from_utf8(out).unwrap();
+    let why = "plain: query parameter `q` has a default with `${`";
+    assert!(
+        out.contains(&format!(
+            "Refused, still in the spec (will be disabled): {why}"
+        )),
+        "{out}"
+    );
+    assert!(
+        out.contains(&format!(
+            "Disabled {}",
+            why.replacen(':', " (data and watermarks kept):", 1)
+        )),
+        "{out}"
+    );
+    assert!(!out.contains("Removed from the spec"), "{out}");
+    assert!(!out.contains("gone from the spec"), "{out}");
 
     let config = std::fs::read_to_string(dir.path().join("apisip.toml")).unwrap();
     assert_ne!(config, before, "the update must have merged something");
@@ -576,9 +597,407 @@ fn update_refuses_a_token_url_that_references_the_environment() {
         .args(["update", "--yes", v2_path.to_str().unwrap()])
         .assert()
         .failure()
-        .stderr(predicate::str::contains("`oauth`"));
+        .stderr(predicate::str::contains(
+            "the auth scheme `oauth` is refused: the tokenUrl contains `${`",
+        ))
+        .stderr(predicate::str::contains("removed").not())
+        .stdout(predicate::str::contains(
+            "Auth scheme refused, still in the spec: oauth: the tokenUrl contains `${`",
+        ))
+        .stdout(predicate::str::contains("removed").not());
     assert_eq!(
         std::fs::read_to_string(dir.path().join("apisip.toml")).unwrap(),
         before
     );
+}
+
+#[test]
+fn update_prints_schema_field_names_without_control_characters() {
+    let dir = tempfile::tempdir().unwrap();
+    let original = fixture("openapi30.yaml");
+    apisip(dir.path())
+        .args(["init", &original, "--yes", "--streams", "users"])
+        .assert()
+        .success();
+
+    let updated = dir.path().join("updated.yaml");
+    let spec = std::fs::read_to_string(original).unwrap().replace(
+        "            email: {type: string}",
+        "            email: {type: string}\n            \"display\\tname\": {type: string}",
+    );
+    std::fs::write(&updated, spec).unwrap();
+
+    let output = apisip(dir.path())
+        .args(["update", "--yes", updated.to_str().unwrap()])
+        .assert()
+        .success();
+    let stdout = std::str::from_utf8(&output.get_output().stdout).unwrap();
+    assert!(
+        stdout.contains("+ display name (string)"),
+        "schema update did not print a sanitized field name"
+    );
+    assert!(!stdout.contains("display\tname"));
+    assert!(
+        !stdout.contains("keeps your version of:"),
+        "an accepted schema change was reported as keeping the local version"
+    );
+
+    let schema = std::fs::read(dir.path().join("schemas/users.json")).unwrap();
+    let schema: serde_json::Value = serde_json::from_slice(&schema).unwrap();
+    assert_eq!(schema["properties"]["display\tname"]["type"], "string");
+}
+
+#[test]
+fn update_strips_control_characters_from_refusal_reasons() {
+    // A refusal reason quotes the spec: an escape sequence in it must not
+    // reach the terminal.
+    let list = serde_json::json!({"200": {"description": "ok", "content": {"application/json": {
+        "schema": {"type": "array", "items": {"type": "object"}}}}}});
+    let spec = |param: serde_json::Value, auth_type: &str| {
+        serde_json::json!({
+            "openapi": "3.0.0",
+            "info": {"title": "t", "version": "1"},
+            "servers": [{"url": "https://api.test/v1"}],
+            "components": {"securitySchemes": {"key": {"type": auth_type, "name": "X-Key", "in": "header"}}},
+            "security": [{"key": []}],
+            "paths": {"/items": {"get": {"parameters": param, "responses": list}}}
+        })
+    };
+    let hostile = "q\u{1b}[31m\u{1b}]52;c;aGk=\u{7}";
+    let dir = tempfile::tempdir().unwrap();
+    let (v1_path, v2_path, v3_path) = (
+        dir.path().join("v1.json"),
+        dir.path().join("v2.json"),
+        dir.path().join("v3.json"),
+    );
+    std::fs::write(&v1_path, spec(serde_json::json!([]), "apiKey").to_string()).unwrap();
+    let param = serde_json::json!([{"name": hostile, "in": "query", "required": true}]);
+    std::fs::write(&v2_path, spec(param, "apiKey").to_string()).unwrap();
+    std::fs::write(&v3_path, spec(serde_json::json!([]), hostile).to_string()).unwrap();
+    apisip(dir.path())
+        .args(["init", v1_path.to_str().unwrap(), "--yes"])
+        .assert()
+        .success();
+
+    let out = apisip(dir.path())
+        .args(["update", "--yes", v3_path.to_str().unwrap()])
+        .assert()
+        .failure()
+        .get_output()
+        .clone();
+    let (stdout, stderr) = (
+        String::from_utf8(out.stdout).unwrap(),
+        String::from_utf8(out.stderr).unwrap(),
+    );
+    assert!(stderr.contains("scheme type `q"), "{stderr}");
+    assert!(!stdout.contains(['\u{1b}', '\u{7}']), "{stdout:?}");
+    assert!(!stderr.contains(['\u{1b}', '\u{7}']), "{stderr:?}");
+
+    let out = apisip(dir.path())
+        .args(["update", "--yes", v2_path.to_str().unwrap()])
+        .assert()
+        .success()
+        .get_output()
+        .stdout
+        .clone();
+    let out = String::from_utf8(out).unwrap();
+    assert!(out.contains("items: requires query parameter `q"), "{out}");
+    assert!(!out.contains(['\u{1b}', '\u{7}']), "{out:?}");
+}
+
+const SHADOW_WARNING: &str =
+    "warning: ACME_STORE_TOKEN is already set in the environment to a value that differs from .env";
+
+/// Answers the interactive prompts of `init`, typing `typed` as the token.
+#[cfg(unix)]
+fn init_typing_token(dir: &Path, shell: Option<&str>, typed: &str) -> String {
+    use rexpect::reader::Options;
+    let mut cmd = std::process::Command::new(bin());
+    cmd.arg("-C")
+        .arg(dir)
+        .args(["init", &fixture("openapi30.yaml")])
+        .env("TERM", "xterm")
+        .env_remove("ACME_STORE_TOKEN");
+    if let Some(v) = shell {
+        cmd.env("ACME_STORE_TOKEN", v);
+    }
+    let mut p = rexpect::session::spawn_with_options(
+        cmd,
+        Options::new()
+            .timeout_ms(Some(15_000))
+            .strip_ansi_escape_codes(true),
+    )
+    .unwrap();
+    for (prompt, answer) in [
+        ("API base URL", ""),
+        ("Where should apisip write data?", ""),
+        ("Output format", ""),
+        ("Authentication", ""),
+        ("Bearer token", typed),
+        ("Streams to download", ""),
+        ("Primary key of `orders`", ""),
+        ("Which plan are you on?", ""),
+    ] {
+        p.exp_string(prompt).unwrap();
+        p.send_line(answer).unwrap();
+    }
+    let out = p.exp_eof().unwrap();
+    assert!(out.contains("Wrote apisip.toml"), "{out}");
+    assert_eq!(
+        std::fs::read_to_string(dir.join(".env")).unwrap(),
+        format!("ACME_STORE_TOKEN={typed}\n")
+    );
+    out
+}
+
+/// A token typed at the prompt goes to .env, but a run would use the shell's.
+#[cfg(unix)]
+#[test]
+fn init_warns_when_the_environment_overrides_the_typed_token() {
+    let dir = tempfile::tempdir().unwrap();
+    let out = init_typing_token(dir.path(), Some("from_shell_5678"), "tok_typed_1234");
+    assert!(out.contains(SHADOW_WARNING), "{out}");
+    assert!(
+        !out.contains("from_shell_5678") && !out.contains("tok_typed_1234"),
+        "{out}"
+    );
+}
+
+/// Replacing the token of an existing .env is not a conflict: the old value
+/// came from the file, not from the shell.
+#[cfg(unix)]
+#[test]
+fn init_does_not_warn_when_the_typed_token_replaces_env() {
+    let dir = tempfile::tempdir().unwrap();
+    std::fs::write(dir.path().join(".env"), "ACME_STORE_TOKEN=tok_old_1234\n").unwrap();
+    let out = init_typing_token(dir.path(), None, "tok_new_5678");
+    assert!(!out.contains("already set in the environment"), "{out}");
+}
+
+#[test]
+fn check_warns_when_the_environment_overrides_env() {
+    let dir = tempfile::tempdir().unwrap();
+    apisip(dir.path())
+        .args(["init", &fixture("openapi30.yaml"), "--yes"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("already set in the environment").not());
+    std::fs::write(dir.path().join(".env"), "ACME_STORE_TOKEN=from-env-file\n").unwrap();
+    // Nothing listens on the server: fail the request without retrying.
+    let config_path = dir.path().join("apisip.toml");
+    let config = std::fs::read_to_string(&config_path).unwrap();
+    let config = config
+        .replacen("retry = { max_tries = 8,", "retry = { max_tries = 1,", 1)
+        .replace("https://api.acme.test/v1", "http://127.0.0.1:9");
+    std::fs::write(&config_path, config).unwrap();
+    let check = |token: &str| {
+        let a = apisip(dir.path())
+            .arg("check")
+            .env("ACME_STORE_TOKEN", token)
+            .timeout(std::time::Duration::from_secs(30))
+            .assert();
+        let out = a.get_output();
+        String::from_utf8_lossy(&out.stdout).to_string() + &String::from_utf8_lossy(&out.stderr)
+    };
+    let out = check("from-shell");
+    assert!(out.contains(SHADOW_WARNING), "{out}");
+    assert!(
+        !out.contains("from-shell") && !out.contains("from-env-file"),
+        "{out}"
+    );
+    // The same value in both places is not a conflict.
+    let out = check("from-env-file");
+    assert!(out.contains("Config:"), "{out}");
+    assert!(!out.contains("already set in the environment"), "{out}");
+    // A UTF-8 BOM must not hide a variable on the first line.
+    std::fs::write(dir.path().join(".env"), "\u{feff}ACME_STORE_TOKEN=abc\n").unwrap();
+    let out = check("from-shell");
+    assert!(
+        out.contains(SHADOW_WARNING),
+        "missing warning for BOM-prefixed .env"
+    );
+    assert!(!out.contains("parsing"), "{out}");
+    assert!(out.contains("FAIL  users"), "{out}");
+    // An empty placeholder in .env holds no other credential to confuse.
+    std::fs::write(dir.path().join(".env"), "ACME_STORE_TOKEN=\n").unwrap();
+    let out = check("from-shell");
+    assert!(out.contains("Config:"), "{out}");
+    assert!(!out.contains("already set in the environment"), "{out}");
+}
+
+#[test]
+fn update_refuses_a_spec_host_whose_address_class_changed() {
+    use std::io::{Read, Write};
+    use std::sync::atomic::{AtomicUsize, Ordering};
+    let listener = std::net::TcpListener::bind("127.0.0.1:0").unwrap();
+    let port = listener.local_addr().unwrap().port();
+    let spec = serde_json::json!({
+        "openapi": "3.0.0",
+        "info": {"title": "t", "version": "1"},
+        "servers": [{"url": format!("http://127.0.0.1:{port}/v1")}],
+        "paths": {"/items": {"get": {"responses": {"200": {"description": "ok",
+            "content": {"application/json": {"schema": {"type": "array",
+                "items": {"type": "object"}}}}}}}}}
+    })
+    .to_string();
+    let served = std::sync::Arc::new(AtomicUsize::new(0));
+    let count = served.clone();
+    std::thread::spawn(move || {
+        for mut conn in listener.incoming().flatten() {
+            let mut buf = [0u8; 4096];
+            let _ = conn.read(&mut buf);
+            // Only spec downloads count: `check` also calls the API here.
+            if buf.starts_with(b"GET /openapi.json") {
+                count.fetch_add(1, Ordering::SeqCst);
+            }
+            let _ = write!(
+                conn,
+                "HTTP/1.1 200 OK\r\ncontent-type: application/json\r\ncontent-length: {}\r\nconnection: close\r\n\r\n{spec}",
+                spec.len()
+            );
+        }
+    });
+    let dir = tempfile::tempdir().unwrap();
+    let url = format!("http://localhost:{port}/openapi.json");
+    apisip(dir.path())
+        .args(["init", &url, "--yes"])
+        .assert()
+        .success();
+    let path = dir.path().join("apisip.toml");
+    let config = std::fs::read_to_string(&path).unwrap();
+    let doc: toml_edit::DocumentMut = config.parse().unwrap();
+    // The base_url host is an IP literal, so this entry is the spec host's.
+    assert_eq!(
+        doc["source"]["address_class"]["localhost"].as_str(),
+        Some("loopback"),
+        "{config}"
+    );
+    assert_eq!(served.load(Ordering::SeqCst), 1);
+
+    std::fs::write(&path, config.replace("\"loopback\"", "\"public\"")).unwrap();
+    apisip(dir.path())
+        .args(["update", "--yes"])
+        .assert()
+        .failure()
+        .stderr(predicate::str::contains("records it as public"));
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        1,
+        "no request after a refusal"
+    );
+
+    std::fs::write(&path, &config).unwrap();
+    apisip(dir.path())
+        .args(["update", "--yes"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("records no address class").not());
+    assert_eq!(served.load(Ordering::SeqCst), 2);
+
+    let unrecorded: String = config
+        .lines()
+        .filter(|l| !l.starts_with("address_class"))
+        .map(|l| format!("{l}\n"))
+        .collect();
+    assert_ne!(unrecorded, config);
+    std::fs::write(&path, unrecorded).unwrap();
+    apisip(dir.path())
+        .args(["update", "--yes"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "records no address class for localhost",
+        ));
+
+    // Without a snapshot, other commands download the spec: checked too.
+    std::fs::write(&path, config.replace("\"loopback\"", "\"public\"")).unwrap();
+    std::fs::remove_file(dir.path().join(".apisip/spec.json")).unwrap();
+    let out = apisip(dir.path()).arg("check").output().unwrap();
+    let text = String::from_utf8_lossy(&out.stdout) + String::from_utf8_lossy(&out.stderr);
+    assert!(text.contains("records it as public"), "{text}");
+    assert_eq!(
+        served.load(Ordering::SeqCst),
+        3,
+        "no request after a refusal"
+    );
+}
+
+#[test]
+fn update_rewrites_durations_in_the_old_syntax_and_nothing_else() {
+    let dir = tempfile::tempdir().unwrap();
+    apisip(dir.path())
+        .args([
+            "init",
+            &fixture("openapi30.yaml"),
+            "--yes",
+            "--plan",
+            "free",
+        ])
+        .assert()
+        .success();
+    let path = dir.path().join("apisip.toml");
+    let text = std::fs::read_to_string(&path).unwrap();
+    assert!(text.contains("period = \"1m\""), "{text}");
+    // A config written by an older version: month and year units, a
+    // sub-hour value only the old syntax reads, and a comment to keep.
+    assert!(
+        text.contains("max_backoff = \"1m\", max_wait = \"10m\""),
+        "{text}"
+    );
+    let old = text
+        .replace("rate_limit = {", "# my limit\nrate_limit = {")
+        .replace("period = \"1m\"", "period = \"1M\"")
+        .replace("max_backoff = \"1m\"", "max_backoff = \"0\"")
+        .replace(
+            "[destination]",
+            "max_cursor_skew = \"1y\" # yearly\n\n[destination]",
+        );
+    std::fs::write(&path, &old).unwrap();
+
+    apisip(dir.path())
+        .arg("list")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(
+            "warning: source.rate_limit.period = \"1M\" uses the old duration syntax; write \"731h\"",
+        ))
+        .stderr(predicate::str::contains("max_wait").not());
+
+    apisip(dir.path())
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains(
+            "source.rate_limit.period: \"1M\" -> \"731h\"",
+        ))
+        .stdout(predicate::str::contains(
+            "source.max_cursor_skew: \"1y\" -> \"8766h\"",
+        ))
+        .stdout(predicate::str::contains(
+            "source.retry.max_backoff: \"0\" -> \"0s\"",
+        ));
+    assert_eq!(std::fs::read_to_string(&path).unwrap(), old);
+
+    apisip(dir.path())
+        .args(["update", "--yes"])
+        .assert()
+        .success();
+    let new = std::fs::read_to_string(&path).unwrap();
+    assert_eq!(
+        new,
+        old.replace("\"1M\"", "\"731h\"")
+            .replace("\"1y\"", "\"8766h\"")
+            .replace("max_backoff = \"0\"", "max_backoff = \"0s\""),
+    );
+
+    apisip(dir.path())
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stdout(predicate::str::contains("No change"));
+    apisip(dir.path())
+        .arg("list")
+        .assert()
+        .success()
+        .stderr(predicate::str::contains("old duration syntax").not());
 }

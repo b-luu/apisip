@@ -2,7 +2,6 @@
 //! never be fetched again.
 
 use apisip::cmd::run::{RunOptions, run};
-use apisip::state::{Manifest, StreamReport};
 use apisip::workspace::Workspace;
 use serde_json::{Value, json};
 use wiremock::matchers::{method, path, query_param, query_param_is_missing};
@@ -66,22 +65,32 @@ incremental = {incremental}
     Workspace::new(Some(dir.to_path_buf())).unwrap()
 }
 
-fn watermark(dir: &std::path::Path) -> Option<String> {
-    let st: apisip::state::State =
-        serde_json::from_slice(&std::fs::read(dir.join("out/_apisip/state.json")).unwrap())
-            .unwrap();
-    st.streams["users"].watermark.clone()
+fn state(dir: &std::path::Path) -> Value {
+    serde_json::from_slice(&std::fs::read(dir.join("out/_apisip/state.json")).unwrap()).unwrap()
 }
 
-fn last_report(dir: &std::path::Path) -> StreamReport {
-    let st: apisip::state::State =
-        serde_json::from_slice(&std::fs::read(dir.join("out/_apisip/state.json")).unwrap())
-            .unwrap();
-    let id = st.streams["users"].last_run_id.clone().unwrap();
-    let m: Manifest =
-        serde_json::from_slice(&std::fs::read(dir.join("out").join(Manifest::path(&id))).unwrap())
-            .unwrap();
-    m.streams["users"].clone()
+fn watermark(dir: &std::path::Path) -> Option<String> {
+    state(dir)["streams"]["users"]["watermark"]
+        .as_str()
+        .map(str::to_owned)
+}
+
+fn last_report(dir: &std::path::Path) -> Value {
+    let st = state(dir);
+    let id = st["streams"]["users"]["last_run_id"].as_str().unwrap();
+    let mut m: Value = serde_json::from_slice(
+        &std::fs::read(dir.join(format!("out/_apisip/runs/{id}.json"))).unwrap(),
+    )
+    .unwrap();
+    m["streams"]["users"].take()
+}
+
+fn warnings(report: &Value) -> impl Iterator<Item = &str> {
+    report["warnings"]
+        .as_array()
+        .unwrap()
+        .iter()
+        .map(|w| w.as_str().unwrap())
 }
 
 #[tokio::test]
@@ -108,13 +117,14 @@ async fn filter_mode_keeps_fetching_after_a_far_future_cursor() {
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     assert_eq!(watermark(dir).as_deref(), Some("2026-01-01T00:00:00Z"));
     let r = last_report(dir);
-    assert_eq!(r.records, 2, "the far-future record is still written");
+    assert_eq!(r["records"], 2, "the far-future record is still written");
     assert!(
-        r.warnings.iter().any(|w| w
-            .starts_with("1 record(s) have a `updated_at` value later than")
-            && w.contains("Z (run start + 1day): they were written")),
+        warnings(&r).any(
+            |w| w.starts_with("1 record(s) have a `updated_at` value later than")
+                && w.contains("Z (run start + 24h): they were written")
+        ),
         "{:?}",
-        r.warnings
+        r["warnings"]
     );
 
     // The next run asks from the real watermark and gets the newer record.
@@ -131,7 +141,10 @@ async fn filter_mode_keeps_fetching_after_a_far_future_cursor() {
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     assert_eq!(watermark(dir).as_deref(), Some("2026-01-02T00:00:00Z"));
     let r = last_report(dir);
-    assert_eq!((r.records, r.unchanged), (2, 1));
+    assert_eq!(
+        (r["records"].as_u64(), r["unchanged"].as_u64()),
+        (Some(2), Some(1))
+    );
 }
 
 #[tokio::test]
@@ -169,7 +182,7 @@ async fn early_stop_keeps_fetching_after_a_far_future_cursor() {
         .await;
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     assert_eq!(watermark(dir).as_deref(), Some("2026-01-02T00:00:00Z"));
-    assert_eq!(last_report(dir).records, 2, "records 2 and 3");
+    assert_eq!(last_report(dir)["records"], 2, "records 2 and 3");
 }
 
 #[tokio::test]
@@ -240,11 +253,11 @@ async fn full_refresh_lowers_a_far_future_watermark() {
     assert_eq!(watermark(dir).as_deref(), Some(FUTURE));
     let r = last_report(dir);
     assert!(
-        r.warnings.iter().any(|w| w
+        warnings(&r).any(|w| w
             .starts_with(&format!("the stored watermark ({FUTURE}) is later than"))
             && w.contains("apisip run --full-refresh --stream users")),
         "{:?}",
-        r.warnings
+        r["warnings"]
     );
 
     // A full refresh saw every record: it resets the watermark.
@@ -290,5 +303,65 @@ async fn integer_cursors_above_2_53_advance_exactly() {
     assert!(run(&ws, RunOptions::default()).await.unwrap());
     assert_eq!(watermark(dir), Some((W + 1).to_string()));
     let r = last_report(dir);
-    assert_eq!((r.records, r.unchanged), (1, 1));
+    assert_eq!(
+        (r["records"].as_u64(), r["unchanged"].as_u64()),
+        (Some(1), Some(1))
+    );
+}
+
+#[tokio::test]
+async fn an_epoch_number_cursor_is_capped() {
+    const NOW: u64 = 1_767_225_600; // 2026-01-01
+    const FAR: u64 = 4_102_444_800; // 2100-01-01
+    let server = MockServer::start().await;
+    let tmp = tempfile::tempdir().unwrap();
+    let dir = tmp.path();
+    let incremental = r#"{ cursor = "id", param = "updated_since", epoch = "seconds" }"#;
+    let ids = |v: &[u64]| Value::Array(v.iter().map(|i| json!({"id": i})).collect());
+
+    Mock::given(method("GET"))
+        .and(path("/users"))
+        .and(query_param_is_missing("updated_since"))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ids(&[NOW, FAR])))
+        .mount(&server)
+        .await;
+    Mock::given(method("GET"))
+        .and(path("/users"))
+        .and(query_param("updated_since", FAR.to_string()))
+        .respond_with(ResponseTemplate::new(200).set_body_json(ids(&[FAR])))
+        .mount(&server)
+        .await;
+    let ws = setup(dir, &server, incremental, "");
+    assert!(run(&ws, RunOptions::default()).await.unwrap());
+    assert_eq!(watermark(dir), Some(NOW.to_string()));
+    let r = last_report(dir);
+    assert_eq!(r["records"], 2, "the far-future record is still written");
+    assert!(
+        warnings(&r).any(
+            |w| w.starts_with("1 record(s) have a `id` value later than")
+                && w.contains(r#"with incremental.epoch = "seconds""#)
+        ),
+        "{:?}",
+        r["warnings"]
+    );
+
+    // A watermark stored past the cap (here, by a huge skew) gets a warning,
+    // and a full refresh lowers it.
+    let full = || RunOptions {
+        full_refresh: true,
+        ..Default::default()
+    };
+    let wide = setup(dir, &server, incremental, r#"max_cursor_skew = "200y""#);
+    assert!(run(&wide, full()).await.unwrap());
+    assert_eq!(watermark(dir), Some(FAR.to_string()));
+    let ws = setup(dir, &server, incremental, "");
+    assert!(run(&ws, RunOptions::default()).await.unwrap());
+    let r = last_report(dir);
+    assert!(
+        warnings(&r).any(|w| w.starts_with(&format!("the stored watermark ({FAR}) is later than"))),
+        "{:?}",
+        r["warnings"]
+    );
+    assert!(run(&ws, full()).await.unwrap());
+    assert_eq!(watermark(dir), Some(NOW.to_string()));
 }

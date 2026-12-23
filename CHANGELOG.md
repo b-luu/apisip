@@ -7,6 +7,52 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+### Changed
+
+- *(incremental)* cursor values of different kinds compare by kind: a timestamp
+  is below a number, and a number is below text. They used to compare as text,
+  which is not transitive (`9 < 10 < "1a" < 9`), so for a cursor field that
+  mixes kinds, the records kept at the highest cursor could depend on the order
+  the records arrived in. The records at the watermark are now tracked for each
+  kind, so a stray value of another kind (`""`, `0`, `"N/A"`) in a timestamp
+  cursor no longer makes the next run write them again. When a `--full-refresh`
+  run sees mostly values of another kind than the stored watermark, the kind
+  order now decides which watermark is kept.
+
+## [0.4.3](https://github.com/b-luu/apisip/compare/v0.4.2...v0.4.3) - 2026-12-21
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.2](https://github.com/b-luu/apisip/compare/v0.4.1...v0.4.2) - 2026-12-02
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.1](https://github.com/b-luu/apisip/compare/v0.4.0...v0.4.1) - 2026-11-18
+
+### Fixed
+
+- *(http)* require a scheme to start with a letter
+- *(http)* read a URL's host only after a real scheme
+- *(release)* build aarch64-apple-darwin on macos-15
+
+### Other
+
+- *(http)* reuse one env var in the authority test
+- Merge remote-tracking branch 'origin/main' into ci/nix-build-only
+- *(contributing)* run the local dist check in a clean checkout
+- *(nix)* fail the dist check on new untracked files
+- *(contributing)* make the release.yml check's sed portable to BSD
+- *(nix)* check release.yml against dist output
+- *(deps)* bump the cargo-minor-patch group with 3 updates ([#140](https://github.com/b-luu/apisip/pull/140))
+- *(http)* write the gzip test payload without an extra copy
+- *(nix)* skip the Nix job on pushes that only touch code
+- *(http)* pin that max_response_mb counts decoded gzip bytes
+- *(nix)* build the flake without running the tests
+
 ## [0.4.0](https://github.com/b-luu/apisip/compare/v0.3.0...v0.4.0) - 2026-11-10
 
 ### Fixed
