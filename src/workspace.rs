@@ -120,7 +120,15 @@ impl Workspace {
         }
         let text = std::fs::read_to_string(&path)
             .with_context(|| format!("reading {}", path.display()))?;
-        Config::parse(&text).with_context(|| format!("invalid {}", path.display()))
+        let config = Config::parse(&text).with_context(|| format!("invalid {}", path.display()))?;
+        for l in crate::config::legacy_durations(&text) {
+            eprintln!(
+                "warning: {} = {:?} uses the old duration syntax; write {:?}. The old syntax \
+                 will be removed in a later version. Run `apisip update` to rewrite it.",
+                l.key, l.old, l.new
+            );
+        }
+        Ok(config)
     }
 
     pub(crate) fn read_config_text(&self) -> Result<String> {
@@ -135,7 +143,8 @@ impl Workspace {
             let text = std::fs::read_to_string(&snap)?;
             return Spec::parse(&text, &config.source.spec);
         }
-        Spec::load(&config.source.spec, &self.dir).await
+        let pins = crate::http::address::spec_pins(&config.source.spec, &config.source)?;
+        Spec::load(&config.source.spec, &self.dir, &pins).await
     }
 
     pub(crate) fn save_meta(&self, spec: &Spec, baseline: &str) -> Result<()> {

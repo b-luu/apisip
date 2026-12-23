@@ -14,6 +14,8 @@ pub(crate) mod prompt;
 pub(crate) mod schema;
 pub(crate) mod sink;
 pub(crate) mod spec;
-pub mod state;
+pub(crate) mod state;
+#[cfg(test)]
+mod time_tests;
 pub(crate) mod views;
 pub mod workspace;

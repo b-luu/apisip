@@ -182,7 +182,7 @@ All subcommands are verbs.
 | `apisip list` | The configured streams, their mode, pagination, schema source and key. Reads only the folder. |
 | `apisip check` | A dry run: validates the config, the credentials and the destination with one request per stream, and checks the first page against the schema. Writes nothing. |
 | `apisip run` | Downloads every enabled stream. `--stream a,b`, `--full-refresh`, `--strict`. |
-| `apisip inspect [<stream>]` | What the destination holds: watermarks, last runs, drift, quarantined records, views. No API calls. |
+| `apisip inspect [<stream>]` | What the destination holds: watermarks, last runs with their page and record counts, drift, quarantined records, views. No API calls. |
 | `apisip replay` | Checks quarantined records again against the current schema and moves those that now pass into the data. `--stream a,b`. |
 | `apisip update [<spec>]` | Diffs a new version of the spec against the config and the schema files, and merges it. `--check` only prints the diff. |
 
@@ -226,7 +226,8 @@ cast = "lossless"                 # default; "exact" or "none" for stricter typi
 ```
 
 - **Secrets:** `${VAR}` is read from `.env`, then from the process
-  environment, which wins.
+  environment, which wins. `init` and `check` warn, naming the variable but
+  never its value, when the environment overrides a value set in `.env`.
 - **Auth:** bearer, API key (header, query or cookie), HTTP basic, and OAuth2
   client credentials. OAuth2 fetches a token from the spec's `tokenUrl`, caches
   it, and refreshes it on expiry or on a 401. The OAuth2 client id and secret
@@ -254,23 +255,34 @@ cast = "lossless"                 # default; "exact" or "none" for stricter typi
   pacing waits between successful pages do not. Keep it well under the time
   between two scheduled runs, so that a slow API never makes one run overlap
   the next.
+- **Durations** (`period`, `max_backoff`, `max_wait`, `max_cursor_skew`) use
+  units from nanoseconds to weeks, such as `"90s"`, `"10m"`, `"2h 30m"` or
+  `"7d"`. Months and years (`"1M"`, `"1y"`), which older versions read, still
+  load with a warning; `apisip update` rewrites them in hours. That support
+  goes in a later version.
 - **Limits:** `max_response_mb` (default 64) is the largest API response
   body apisip reads. A larger one fails the stream with its size; raise the
   setting, or lower the page size the stream requests. An OAuth2 token
-  response is capped at 1 MB. `max_pages` (default 1000) is the most pages
-  one stream fetches in one run, counting the empty or repeated page that
-  ends pagination. A stream with more fails rather than commit part of its
-  data; raise it, or set it to 0 for no limit.
-- **Addresses:** `init` records whether each host in `base_url` and
-  `token_url` resolves to a public, private, loopback or link-local address,
-  for example `address_class = { "api.example.com" = "public" }`. `update`
+  response is capped at 1 MB. A spec that `init` or `update` downloads is
+  capped at 64 MiB and 5 minutes. To use a larger spec, save it to a file and
+  pass its path. `max_pages` (default 1000) is the most pages
+  one stream fetches in one run. apisip fetches one more page past it, and
+  the stream is complete if that page is empty and ends pagination. A
+  stream with more fails rather than commit part of its data; raise it, or
+  set it to 0 for no limit.
+- **Addresses:** `init` records whether each host in `base_url`,
+  `token_url` and the spec URL resolves to a public, private, loopback or
+  link-local address, for example `address_class = { "api.example.com" = "public" }`. `update`
   records the class of a new host the same way. `run` and
   `check` refuse a host that now resolves to another class, and connect only
-  to the addresses they checked. When the change is intended, edit the
+  to the addresses they checked; `update` does the same for the spec URL
+  host before it downloads the spec. When the change is intended, edit the
   class or re-run `init`. IP literals and hosts written with `${VAR}` are not
-  recorded. A recorded host is resolved once per run, so a name that does
-  not resolve fails the run at the start, and the run keeps the addresses
-  it checked until it ends. Write host names in lowercase.
+  recorded, and `run` and `check` warn about an entry for one of them, or for
+  a host outside the base, token and spec URLs. A recorded host is resolved
+  once per run, so a name that does not resolve
+  fails the run at the start, and the run keeps the addresses it checked
+  until it ends. Write host names in lowercase.
 - **S3:** the standard variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
   `AWS_REGION`, and `AWS_ENDPOINT_URL` for S3-compatible stores (R2, Garage,
   SeaweedFS, Ceph...). `init` asks for them when the destination is `s3://`.
@@ -310,12 +322,16 @@ A cursor value that breaks the spec, or whose type differs from the others
 counts those records.
 
 A timestamp cursor later than the run start plus `max_cursor_skew` (under
-`[source]`, default `"1d"`) does not move the watermark either. One record
+`[source]`, default `"24h"`) does not move the watermark either. One record
 dated 2099 by mistake would otherwise become the watermark, and every later
 record would never be fetched. The record is still written, and the run warns.
 Raise the setting if your API has real future dates (scheduled records); a
-large value such as `"200y"` turns the cap off. Number and text cursors are
-not capped. If a run before this check stored a far-future watermark, `run`
+large value such as `"200y"` turns the cap off. Text cursors are not capped,
+and number cursors only when they hold epoch time: `init` sets
+`epoch = "seconds"` in the stream's `incremental` table when the spec marks
+the cursor `format: unix-time`. Set `epoch = "seconds"` or `"milliseconds"`
+by hand when the spec says nothing; without it, apisip cannot tell epoch time
+from a counter. If a run before this check stored a far-future watermark, `run`
 warns about it, and `apisip run --full-refresh --stream <name>` resets it to
 the newest value under the cap (it needs at least one). A far-future record is
 written again on every run; the views deduplicate it.
