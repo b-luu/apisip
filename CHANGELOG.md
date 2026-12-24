@@ -7,6 +7,121 @@ and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0
 
 ## [Unreleased]
 
+## [0.5.0](https://github.com/b-luu/apisip/compare/v0.4.3...v0.5.0) - 2026-12-24
+
+### Added
+
+- *(config)* move from chrono and humantime to jiff
+- *(inspect)* show the page count of each stream's runs
+- warn when the environment overrides a variable in .env
+
+### Fixed
+
+- *(deps)* raise serde_json floor to 1.0.157
+- *(update)* sanitize schema field names in output
+- *(cmd)* keep environment shadow warnings private
+- *(deps)* replace yanked pin-project-lite release
+- *(spec)* mask credentials in download errors
+- *(update)* explain when an unset URL scheme hides a host
+- *(spec)* verify host checks and download caps work together
+- *(env)* read the first variable after a UTF-8 BOM
+- *(config)* read timestamps and durations exactly as before the jiff move
+- *(run)* describe the epoch setting, not the value, in the cap warning
+- *(run)* name the epoch unit in the far-future cursor warning
+- *(incremental)* cap far-future epoch-number cursors
+- *(incremental)* track the boundary records for each cursor kind
+- *(incremental)* order cursor values of different kinds by kind
+- *(http)* strip control characters from the address_class warning
+- *(http)* compare address_class IP keys as addresses
+- *(http)* never show an IP from ${VAR} in the address_class warning
+- *(http)* warn about address_class entries that are never checked
+- *(update)* keep a relative token_url relative when its query holds a URL
+- *(update)* point the unreadable-host warning at a remedy that records it
+- *(update)* name an unset-scheme token_url and correct the warning
+- *(update)* record each readable host and name the unreadable URL
+- *(spec)* cap the size and time of a spec download
+- *(update)* warn about an unrecorded spec host update will not record
+- *(update)* check the address class of the spec URL host
+- *(inspect)* say "1 page" instead of "1 pages"
+- never fail init or check on a .env the warning cannot read
+- *(update)* strip control characters from printed refusal reasons
+- *(update)* name the refusal reason instead of reporting a removal
+- *(http)* say the stream has more than max_pages pages, not that it has a next page
+- *(http)* let max_pages pass a stream that ends with an empty page
+
+### Other
+
+- *(release)* merge main into the v0.5.0 integration
+- *(update)* verify schema drift and retained field notices
+- *(update)* cover a relative token_url without a variable
+- *(spec)* report an oversized success without dumping the body
+- *(state)* [**breaking**] keep state types internal
+- *(config)* fold the duration match so every arm is tested
+- pin offset bounds, negative offsets and the one-day staging edge
+- *(config)* pin exact and sub-nanosecond fractions in the old syntax
+- pin every time and duration format before the crate swap
+- say the cursor cap covers epoch numbers too
+- *(incremental)* say beyond also caps epoch numbers
+- *(e2e)* a plain incremental run warns of no boundary overflow
+- [**breaking**] narrow the library API to what the binary and tests use
+- *(http)* cover an IPv6 host from ${VAR} in the address_class warning
+- *(update)* cover a `?` or `#` before an embedded URL in token_url
+- *(update)* a relative token_url is not reported unreadable
+- *(readme)* name the spec download limits
+- *(inspect)* stop the per-run prefix shadowing pages()
+- mention the warning when the environment overrides .env
+- cover an empty .env placeholder in the override warning
+- *(release)* compare the dist version as a plain string
+- *(release)* check that install-dist pins cargo-dist-version
+- *(release)* keep the dist version out of the release edits patch
+- *(deps)* bump the cargo-minor-patch group across 1 directory with 9 updates
+
+### Changed
+
+- *(incremental)* cursor values of different kinds compare by kind: a timestamp
+  is below a number, and a number is below text. They used to compare as text,
+  which is not transitive (`9 < 10 < "1a" < 9`), so for a cursor field that
+  mixes kinds, the records kept at the highest cursor could depend on the order
+  the records arrived in. The records at the watermark are now tracked for each
+  kind, so a stray value of another kind (`""`, `0`, `"N/A"`) in a timestamp
+  cursor no longer makes the next run write them again. When a `--full-refresh`
+  run sees mostly values of another kind than the stored watermark, the kind
+  order now decides which watermark is kept.
+
+## [0.4.3](https://github.com/b-luu/apisip/compare/v0.4.2...v0.4.3) - 2026-12-21
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.2](https://github.com/b-luu/apisip/compare/v0.4.1...v0.4.2) - 2026-12-02
+
+### Other
+
+- update Cargo.lock dependencies
+
+## [0.4.1](https://github.com/b-luu/apisip/compare/v0.4.0...v0.4.1) - 2026-11-18
+
+### Fixed
+
+- *(http)* require a scheme to start with a letter
+- *(http)* read a URL's host only after a real scheme
+- *(release)* build aarch64-apple-darwin on macos-15
+
+### Other
+
+- *(http)* reuse one env var in the authority test
+- Merge remote-tracking branch 'origin/main' into ci/nix-build-only
+- *(contributing)* run the local dist check in a clean checkout
+- *(nix)* fail the dist check on new untracked files
+- *(contributing)* make the release.yml check's sed portable to BSD
+- *(nix)* check release.yml against dist output
+- *(deps)* bump the cargo-minor-patch group with 3 updates ([#140](https://github.com/b-luu/apisip/pull/140))
+- *(http)* write the gzip test payload without an extra copy
+- *(nix)* skip the Nix job on pushes that only touch code
+- *(http)* pin that max_response_mb counts decoded gzip bytes
+- *(nix)* build the flake without running the tests
+
 ## [0.4.0](https://github.com/b-luu/apisip/compare/v0.3.0...v0.4.0) - 2026-11-10
 
 ### Fixed
