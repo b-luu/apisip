@@ -51,8 +51,8 @@ API's vendor, not a copy from an unknown source.
   spec: it names the hosts and the environment variables apisip sends, and
   the S3 endpoint that receives your exported data and signed S3 requests
   (`http://` allowed).
-- A spec given as a URL is fetched with redirects followed and read whole
-  into memory.
+- A spec given as a URL is fetched with redirects followed. The download
+  is limited to 64 MiB of decoded data and five minutes.
 
 While reading the spec, apisip follows only local `$ref`s (inside the same
 document) and fetches no other URL. Only a stream's response schema is
@@ -88,8 +88,7 @@ holds every stream's schema in memory at once.
 - A page that repeats the previous one stops pagination.
 - An API response body over `max_response_mb` (default 64 MB) fails the
   stream, and an OAuth2 token response over 1 MB fails the streams that need the token, so a huge
-  or endless response cannot exhaust memory. The spec that `init` and
-  `update` download is still read whole. A stream with more
+  or endless response cannot exhaust memory. A stream with more
   than `max_pages` pages in one run (default 1000, 0 for no limit) fails, so
   an API that paginates forever cannot keep a run going.
 - A next-page link or a redirect fails the stream unless it stays on the
@@ -112,7 +111,9 @@ holds every stream's schema in memory at once.
   finds no spec snapshot in `.apisip/`) refuses to download the spec when
   the host now resolves to another class. `init` itself trusts the URL you
   give it, as `update --spec` does for a new host, which it then records.
-  Not checked: a redirect from the spec URL, which is followed to any host.
+  A redirect from the spec URL may go to another host without a class
+  check. For downloads through an HTTP proxy, the proxy resolves the host
+  name itself and apisip cannot pin the connection to the checked addresses.
 - The parts of API response bodies shown in error messages, and the spec
   text that `init` prints, have their control characters replaced by spaces,
   so they cannot send terminal escape sequences.

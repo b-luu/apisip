@@ -7,9 +7,8 @@
 use std::time::Duration;
 
 use apisip::cmd::run::{RunOptions, run};
-use apisip::state::State;
 use apisip::workspace::Workspace;
-use serde_json::json;
+use serde_json::{Value, json};
 use wiremock::matchers::{method, path};
 use wiremock::{Mock, MockServer, ResponseTemplate};
 
@@ -61,15 +60,15 @@ primary_key = "id"
     let state_file = dir.join("out/_apisip/state.json");
     let mut state = loop {
         if let Ok(b) = std::fs::read(&state_file)
-            && let Ok(s) = serde_json::from_slice::<State>(&b)
-            && s.owner.is_some()
+            && let Ok(s) = serde_json::from_slice::<Value>(&b)
+            && s["owner"].is_string()
         {
             break s;
         }
         assert!(!running.is_finished(), "the run ended before claiming");
         tokio::time::sleep(Duration::from_millis(10)).await;
     };
-    state.owner = Some("another-folder".into());
+    state["owner"] = json!("another-folder");
     std::fs::write(&state_file, serde_json::to_vec(&state).unwrap()).unwrap();
 
     assert!(!running.await.unwrap().unwrap(), "the stream must fail");
@@ -77,7 +76,10 @@ primary_key = "id"
         .map(|rd| rd.flatten().map(|e| e.path()).collect())
         .unwrap_or_default();
     assert!(data.is_empty(), "nothing committed: {data:?}");
-    let state: State = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
-    assert_eq!(state.owner.as_deref(), Some("another-folder"));
-    assert!(state.streams.is_empty(), "{state:?}");
+    let state: Value = serde_json::from_slice(&std::fs::read(&state_file).unwrap()).unwrap();
+    assert_eq!(state["owner"].as_str(), Some("another-folder"));
+    assert!(
+        state["streams"].as_object().unwrap().is_empty(),
+        "{state:?}"
+    );
 }

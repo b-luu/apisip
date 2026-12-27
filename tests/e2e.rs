@@ -177,6 +177,7 @@ fn jsonl_init_check_run_and_incremental_rerun() {
         first_out.contains("Views: data/_apisip/views/all.sql"),
         "{first_out}"
     );
+    assert!(!first_out.contains("share the newest"), "{first_out}");
     let after_first = mock.requests();
     for (stream, n) in [("users", 25), ("orders", 30), ("events", 20), ("plans", 6)] {
         assert_eq!(records(d, stream).len(), n, "{stream}");
@@ -449,7 +450,8 @@ fn inspect_reads_the_destination_without_the_api() {
     let text = std::fs::read_to_string(&config).unwrap();
     std::fs::write(
         &config,
-        text.replace("name = \"users\"\n", "name = \"users\"\ncast = \"none\"\n"),
+        text.replace("name = \"users\"\n", "name = \"users\"\ncast = \"none\"\n")
+            .replace("max_pages = 1000\n", "max_pages = 50\n"),
     )
     .unwrap();
     apisip(d).arg("run").assert().success();
@@ -476,19 +478,23 @@ fn inspect_reads_the_destination_without_the_api() {
         "{users}"
     );
     assert!(
-        users.ends_with(" ok 0 1 0"),
-        "records, quarantined, drift: {users}"
+        users.ends_with(" ok 1 0 1 0"),
+        "pages, records, quarantined, drift: {users}"
     );
-    assert!(row("plans").ends_with(" ok 6 0 0"), "{out}");
-    assert_eq!(row("orders"), "orders early stop (disabled) - never - 0 -");
+    assert!(row("plans").ends_with(" ok 2 6 0 0"), "{out}");
+    assert_eq!(
+        row("orders"),
+        "orders early stop (disabled) - never - - 0 -"
+    );
+    assert!(out.contains("max_pages = 50 pages in one run"), "{out}");
 
     let out = stdout(&apisip(d).args(["inspect", "users"]).assert().success());
     for expected in [
         "Cursor:     updated_at".to_string(),
         format!("Watermark:  {watermark}"),
         "Schema:     schemas/users.json (spec)".into(),
-        "24 records, 1 quarantined".into(),
-        "0 records, 0 quarantined, 1 unchanged".into(),
+        "3 pages, 24 records, 1 quarantined".into(),
+        "1 page, 0 records, 0 quarantined, 1 unchanged".into(),
         "data/users/_quarantine/".into(),
         "(1 records)".into(),
         "data/_apisip/views/users_current.sql".into(),
@@ -502,11 +508,28 @@ fn inspect_reads_the_destination_without_the_api() {
     let out = stdout(&apisip(d).arg("inspect").assert().success());
     let users = out.lines().find(|l| l.starts_with("users ")).unwrap();
     let users = users.split_whitespace().collect::<Vec<_>>().join(" ");
-    assert!(users.ends_with(" ok 0 0 0"), "{users}");
+    assert!(users.ends_with(" ok 1 0 0 0"), "{users}");
     let out = stdout(&apisip(d).args(["inspect", "users"]).assert().success());
-    assert!(out.contains("ok (replay)"), "{out}");
-    assert!(out.contains("1 records, 0 quarantined"), "{out}");
+    assert!(
+        out.contains("ok (replay) 1 records, 0 quarantined"),
+        "{out}"
+    );
     assert!(out.contains("Quarantine:\n  empty"), "{out}");
+    // max_pages = 0 means no limit: no cap to show.
+    std::fs::write(
+        &config,
+        text.replace("max_pages = 1000\n", "max_pages = 0\n"),
+    )
+    .unwrap();
+    let out = stdout(&apisip(d).arg("inspect").assert().success());
+    assert!(!out.contains("max_pages"), "{out}");
+    std::fs::write(
+        &config,
+        text.replace("max_pages = 1000\n", "max_pages = 1\n"),
+    )
+    .unwrap();
+    let out = stdout(&apisip(d).arg("inspect").assert().success());
+    assert!(out.contains("max_pages = 1 page in one run"), "{out}");
     apisip(d)
         .args(["inspect", "nope"])
         .assert()
@@ -550,6 +573,36 @@ fn a_missing_rate_limit_is_warned_about() {
             .assert()
             .success()
             .stderr(predicate::str::contains("no rate_limit in apisip.toml"));
+    }
+}
+
+#[test]
+fn an_address_class_entry_never_checked_is_warned_about() {
+    let mock = Mock::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    init(&mock, d, &["--streams", "plans"]);
+    let config = d.join("apisip.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text: String = text
+        .lines()
+        .map(|l| {
+            if l.starts_with("base_url") {
+                format!("{l}\naddress_class = {{ \"old.example.test\" = \"public\" }}\n")
+            } else {
+                format!("{l}\n")
+            }
+        })
+        .collect();
+    std::fs::write(&config, text).unwrap();
+    for cmd in ["check", "run"] {
+        apisip(d)
+            .arg(cmd)
+            .assert()
+            .success()
+            .stderr(predicate::str::contains(
+                "the \"old.example.test\" entry of address_class under [source] is never checked",
+            ));
     }
 }
 
@@ -1004,13 +1057,13 @@ fn update_merges_the_v2_spec() {
     // A run sees the undeclared `nickname`; the same spec offers to declare it.
     apisip(d).arg("run").assert().success();
     let users_schema = d.join("schemas/users.json");
-    apisip(d)
-        .args(["update", "--check"])
-        .assert()
-        .success()
-        .stdout(predicate::str::contains(
-            "? nickname (string): undeclared, seen in each recent run",
-        ));
+    let check = apisip(d).args(["update", "--check"]).assert().success();
+    let out = stdout(&check);
+    assert!(out.contains("? nickname (string): undeclared, seen in each recent run"));
+    assert!(
+        out.contains("undeclared field nickname ("),
+        "update did not report the last run's schema drift"
+    );
     let spawn = |args: &[&str]| {
         let mut cmd = std::process::Command::new(assert_cmd::cargo::cargo_bin("apisip"));
         cmd.arg("-C")
