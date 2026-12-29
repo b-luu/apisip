@@ -40,7 +40,7 @@ pub async fn write_all(store: &Store, config: &Config, state: &State) -> Result<
             ("current", current_sql(s, &source, last_run)),
             (
                 "history",
-                history_sql(s, &source, last_run, st.last_committed_at),
+                history_sql(s, &source, last_run, st.last_committed_at, st.last_run_full),
             ),
         ];
         for (kind, sql) in views {
@@ -117,6 +117,7 @@ fn history_sql(
     source: &str,
     last_run: &str,
     committed_at: Option<Timestamp>,
+    last_run_full: bool,
 ) -> Option<String> {
     let key = key_list(s)?;
     if s.mode() == Mode::FullRefresh {
@@ -143,12 +144,13 @@ fn history_sql(
         // of a full refresh (`run_id=` folders) are snapshots: a stream that
         // was incremental before also has runs that hold just the changes.
         // A snapshot is dated by its last page, so it never ends a version
-        // before that version starts.
+        // before that version starts. A last run without rows is an empty
+        // snapshot only when it was a full refresh.
         let emptied_at = match committed_at {
-            Some(_) => format!(
+            Some(_) if last_run_full => format!(
                 "\n      when not exists (from runs where {RUN_ID} = {last_run}) then {fallback}"
             ),
-            None => String::new(),
+            _ => String::new(),
         };
         return Some(format!(
             "with snapshots as (\n  \
@@ -264,7 +266,7 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
         assert!(current.contains(
             r#"partition by "id" order by "meta"."updated_at" desc nulls last, _apisip_extracted_at desc"#
         ));
-        let history = history_sql(&s, &src, "r1", None).unwrap();
+        let history = history_sql(&s, &src, "r1", None, true).unwrap();
         assert!(history.contains(r#"lead("meta"."updated_at") over (partition by "id""#));
     }
 
@@ -278,7 +280,7 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
                 .ends_with("= 'it''s'")
         );
         assert!(
-            history_sql(&s, &src, "r1", None)
+            history_sql(&s, &src, "r1", None, true)
                 .unwrap()
                 .contains("lag(_apisip_hash)")
         );
@@ -290,21 +292,21 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
         let src = read_files("/data", "plans", Format::Jsonl);
         let unbounded = format!("(select max(_apisip_extracted_at) from {src}))");
         let at = "2026-11-08T21:30:00.123456Z".parse().unwrap();
-        let bounded = history_sql(&s, &src, "r1", Some(at)).unwrap();
+        let bounded = history_sql(&s, &src, "r1", Some(at), true).unwrap();
         assert!(
             bounded.contains("'2026-11-08T21:30:00.123456Z')"),
             "{bounded}"
         );
         assert!(!bounded.contains(&unbounded), "{bounded}");
         let at = "2026-11-08T21:30:00.123456789Z".parse().unwrap();
-        let bounded = history_sql(&s, &src, "r1", Some(at)).unwrap();
+        let bounded = history_sql(&s, &src, "r1", Some(at), true).unwrap();
         assert!(
             bounded.contains("'2026-11-08T21:30:00.123456Z')"),
             "{bounded}"
         );
         // A state without a commit time keeps the old bound.
         assert!(
-            history_sql(&s, &src, "r1", None)
+            history_sql(&s, &src, "r1", None, true)
                 .unwrap()
                 .contains(&unbounded)
         );
@@ -359,6 +361,7 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
             &read_files(&base, "plans", format),
             &format!("r{last}"),
             at.map(|t| t.parse().unwrap()),
+            true,
         )
         .unwrap();
         sql.push_str(&format!(
@@ -472,6 +475,6 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
             "name = \"events\"\npath = \"/events\"\nincremental = { cursor = \"at\", param = \"since\" }",
         );
         assert!(current_sql(&s, "x", "r").is_none());
-        assert!(history_sql(&s, "x", "r1", None).is_none());
+        assert!(history_sql(&s, "x", "r1", None, true).is_none());
     }
 }

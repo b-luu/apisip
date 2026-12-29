@@ -992,6 +992,38 @@ fn an_empty_stream_does_not_break_the_views() {
     }
 }
 
+#[test]
+fn an_empty_incremental_run_is_not_an_empty_snapshot() {
+    for format in ["jsonl", "parquet"] {
+        let mock = Mock::start();
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        init(&mock, d, &["--streams", "users,plans", "--format", format]);
+        apisip(d).arg("run").assert().success();
+        // Nothing changed: this run commits no users record.
+        apisip(d).arg("run").assert().success();
+        let config = d.join("apisip.toml");
+        let mut doc: toml_edit::DocumentMut =
+            std::fs::read_to_string(&config).unwrap().parse().unwrap();
+        for s in doc["streams"].as_array_of_tables_mut().unwrap().iter_mut() {
+            s.remove("incremental");
+        }
+        std::fs::write(&config, doc.to_string()).unwrap();
+        // The views of users are rewritten before its first full refresh.
+        apisip(d)
+            .args(["run", "--stream", "plans"])
+            .assert()
+            .success();
+        let open = "select count(*) || ':' || count(valid_to) from users_history";
+        let Some(n) = duckdb(d, open) else {
+            return;
+        };
+        assert_eq!(n, "25:0", "{format}");
+        apisip(d).arg("run").assert().success();
+        assert_eq!(duckdb(d, open).unwrap(), "25:0", "{format}");
+    }
+}
+
 #[cfg(unix)]
 #[test]
 fn a_closed_stdout_ends_the_output_quietly() {
