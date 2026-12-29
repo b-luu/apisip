@@ -2,13 +2,14 @@
 //! host name resolves to a public, private, loopback or link-local address.
 //! `run` and `check` resolve it once, refuse a class that changed, and
 //! connect only to the addresses they checked. `update` does the same for
-//! the host it downloads the spec from.
+//! the host it downloads the spec from, and a redirect of that download must
+//! lead to a public address.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use anyhow::{Context, Result, bail};
-use url::Host;
+use url::{Host, Url};
 
 use crate::auth::resolve_token_url;
 use crate::cmd::printable;
@@ -17,13 +18,17 @@ use crate::config::{AddressClass, AuthConfig, Source};
 pub fn classify(ip: IpAddr) -> AddressClass {
     match ip {
         IpAddr::V4(v4) => {
-            let [a, b, ..] = v4.octets();
+            let [a, b, c, _] = v4.octets();
             // 0.0.0.0/8 reaches the local machine on Linux.
             if v4.is_loopback() || a == 0 {
                 AddressClass::Loopback
             } else if v4.is_link_local() {
                 AddressClass::LinkLocal
-            } else if v4.is_private() || (a == 100 && b & 0xc0 == 64) {
+            } else if v4.is_private()
+                || (a == 100 && b & 0xc0 == 64)
+                // Reserved, and home to a cloud metadata address (192.0.0.192).
+                || [a, b, c] == [192, 0, 0]
+            {
                 AddressClass::Private
             } else {
                 AddressClass::Public
@@ -46,7 +51,11 @@ pub fn classify(ip: IpAddr) -> AddressClass {
                 AddressClass::Loopback
             } else if first & 0xffc0 == 0xfe80 {
                 AddressClass::LinkLocal
-            } else if first & 0xfe00 == 0xfc00 || first & 0xffc0 == 0xfec0 {
+            } else if first & 0xfe00 == 0xfc00
+                || first & 0xffc0 == 0xfec0
+                // NAT64 for local use (64:ff9b:1::/48).
+                || seg[..3] == [0x64, 0xff9b, 1]
+            {
                 AddressClass::Private
             } else {
                 AddressClass::Public
@@ -373,6 +382,35 @@ pub fn spec_pins(spec: &str, source: &Source) -> Result<Vec<(String, Vec<SocketA
     Ok(vec![(host, addrs)])
 }
 
+/// The checked addresses of the host a spec download is redirected to, none
+/// for an IP literal. Fails unless every address is public.
+pub fn redirect_pins(to: &Url) -> Result<Vec<(String, Vec<SocketAddr>)>> {
+    let (addrs, pins) = match to.host() {
+        Some(Host::Domain(d)) => {
+            let addrs = lookup(d)?;
+            (addrs.clone(), vec![(d.to_string(), addrs)])
+        }
+        Some(Host::Ipv4(ip)) => (vec![(ip, 0).into()], vec![]),
+        Some(Host::Ipv6(ip)) => (vec![(ip, 0).into()], vec![]),
+        None => bail!("refused a redirect to a URL with no host"),
+    };
+    if let Some(a) = addrs
+        .iter()
+        .find(|a| classify(a.ip()) != AddressClass::Public)
+    {
+        bail!(
+            "refused a redirect to {}: {} is a {} address, and a spec download follows \
+             redirects to another server only at a public address: if you trust the \
+             target, pass the full URL it redirects to as the spec, or save the spec to a \
+             file and pass its path",
+            super::shown_origin(to),
+            a.ip(),
+            classify(a.ip())
+        );
+    }
+    Ok(pins)
+}
+
 fn warn_unrecorded(host: &str) {
     eprintln!(
         "warning: apisip.toml records no address class for {host}, so a DNS change \
@@ -424,6 +462,10 @@ mod tests {
             ("64:ff9b::a00:5", AddressClass::Private),
             ("64:ff9b::808:808", AddressClass::Public),
             ("fec0::1", AddressClass::Private),
+            ("64:ff9b:1::a00:5", AddressClass::Private),
+            ("64:ff9b:2::1", AddressClass::Public),
+            ("192.0.0.192", AddressClass::Private),
+            ("192.0.1.1", AddressClass::Public),
         ] {
             assert_eq!(classify(ip.parse().unwrap()), want, "{ip}");
         }

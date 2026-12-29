@@ -221,7 +221,7 @@ There is no lock on the destination. A lease on S3 needs an expiry, so a crashed
 
 One crate, a lib plus the `apisip` binary:
 
-- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0. Downloads use the checked addresses when the spec host has a recorded address class, and are limited to 64 MiB and five minutes.
+- **`spec/`:** loads a URL or file in JSON or YAML, walks `serde_json::Value`, and resolves local `$ref`s. One walker covers OpenAPI 3.0, 3.1 and Swagger 2.0. Downloads use the checked addresses when the spec host has a recorded address class, follow a redirect to another server only at a public address, and are limited to 64 MiB and five minutes.
 - **`detect/`:** turns a spec into stream definitions.
   - **Candidates:** `GET` with no required path params, whose success response declares a JSON body. The rest are listed as "skipped: needs parent stream", since child streams are a follow-up.
   - **Records:** the 200 schema is an array, or an object with one array property.

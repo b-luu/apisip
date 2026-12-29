@@ -276,7 +276,9 @@ cast = "lossless"                 # default; "exact" or "none" for stricter typi
   records the class of a new host the same way. `run` and
   `check` refuse a host that now resolves to another class, and connect only
   to the addresses they checked; `update` does the same for the spec URL
-  host before it downloads the spec. When the change is intended, edit the
+  host before it downloads the spec. A spec download follows a redirect to
+  another server only when that server has a public address; for an internal
+  one, pass the target URL itself. When the class change is intended, edit the
   class or re-run `init`. IP literals and hosts written with `${VAR}` are not
   recorded, and `run` and `check` warn about an entry for one of them, or for
   a host outside the base, token and spec URLs. A recorded host is resolved

@@ -51,8 +51,9 @@ API's vendor, not a copy from an unknown source.
   spec: it names the hosts and the environment variables apisip sends, and
   the S3 endpoint that receives your exported data and signed S3 requests
   (`http://` allowed).
-- A spec given as a URL is fetched with redirects followed. The download
-  is limited to 64 MiB of decoded data and five minutes.
+- A spec given as a URL is fetched with up to 10 redirects followed, to
+  another server only at a public address (see below). The download is
+  limited to 64 MiB of decoded data and five minutes.
 
 While reading the spec, apisip follows only local `$ref`s (inside the same
 document) and fetches no other URL. Only a stream's response schema is
@@ -111,9 +112,14 @@ holds every stream's schema in memory at once.
   finds no spec snapshot in `.apisip/`) refuses to download the spec when
   the host now resolves to another class. `init` itself trusts the URL you
   give it, as `update --spec` does for a new host, which it then records.
-  A redirect from the spec URL may go to another host without a class
-  check. For downloads through an HTTP proxy, the proxy resolves the host
+  A redirect of the download to another scheme, host or port is resolved
+  before it is followed, and refused unless every address is public;
+  apisip then connects only to those addresses. A redirect on the same
+  scheme, host and port goes to the address already in use, whatever its
+  class. For downloads through an HTTP proxy, the proxy resolves the host
   name itself and apisip cannot pin the connection to the checked addresses.
+  A redirect to another server must still resolve to public addresses on this
+  machine.
 - The parts of API response bodies shown in error messages, and the spec
   text that `init` prints, have their control characters replaced by spaces,
   so they cannot send terminal escape sequences.
