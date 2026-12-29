@@ -166,7 +166,7 @@ fn history_sql(
                select {RUN_ID}, max({EXTRACTED_AT}) as _apisip_run_at, bool_and(_apisip_full) as _apisip_run_full\n  \
                from snapshots group by {RUN_ID}\n\
              ), numbered as (\n  \
-               select {RUN_ID},\n    \
+               select {RUN_ID}, _apisip_run_full,\n    \
                  count(*) filter (where _apisip_run_full) over (order by _apisip_run_at, {RUN_ID}\n      \
                    rows unbounded preceding) as _apisip_n,\n    \
                  min(_apisip_run_at) filter (where _apisip_run_full) over (order by _apisip_run_at, {RUN_ID}\n      \
@@ -175,7 +175,7 @@ fn history_sql(
              ), changes as (\n  \
                select *,\n    \
                  lag(_apisip_hash) over (partition by {key} order by {EXTRACTED_AT}) as _apisip_prev,\n    \
-                 coalesce(max(_apisip_n) over earlier < _apisip_n - _apisip_full::int, false) as _apisip_returned,\n    \
+                 coalesce(max(_apisip_n) over earlier < _apisip_n - _apisip_run_full::int, false) as _apisip_returned,\n    \
                  max(_apisip_next_at) over earlier as _apisip_left_at,\n    \
                  case\n      \
                    when max(_apisip_n) over (partition by {key}) < (select max(_apisip_n) from numbered)\n        \
@@ -194,8 +194,8 @@ fn history_sql(
                from changes\n  \
                where _apisip_returned or _apisip_prev is distinct from _apisip_hash\n\
              )\n\
-             select * exclude (_apisip_hash, _apisip_last_seen, _apisip_full, _apisip_n, _apisip_next_at,\n    \
-                 _apisip_prev, _apisip_returned, _apisip_left_at, _apisip_gone_at),\n  \
+             select * exclude (_apisip_hash, _apisip_last_seen, _apisip_full, _apisip_run_full, _apisip_n,\n    \
+                 _apisip_next_at, _apisip_prev, _apisip_returned, _apisip_left_at, _apisip_gone_at),\n  \
                valid_to is null and _apisip_last_seen = {last_run} as is_current\n\
              from versions"
         ));
@@ -472,6 +472,18 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
             3,
             None,
             "1a 1.0>2.0, 1b 2.0>*, 2a 1.1>2.0, 2b 2.0>*, 3a 1.2>*",
+        );
+        // Key 2 comes back in such a run: its gap still shows.
+        assert_history(
+            &[
+                (1, true, "1a 2a"),
+                (2, true, "1a"),
+                (3, false, "1a"),
+                (3, true, "2a"),
+            ],
+            3,
+            None,
+            "1a 1.0>*, 2a 1.1>2.0, 2a 3.0>*",
         );
     }
 
