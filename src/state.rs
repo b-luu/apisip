@@ -43,6 +43,9 @@ pub struct StreamState {
         with = "crate::config::timestamp_str::option"
     )]
     pub(crate) last_committed_at: Option<Timestamp>,
+    /// The last committed run was a full snapshot, not only the changes.
+    #[serde(default, skip_serializing_if = "std::ops::Not::not")]
+    pub(crate) last_run_full: bool,
     /// Cursor range of the last committed run, to flag overlaps.
     #[serde(default, skip_serializing_if = "Option::is_none")]
     pub(crate) last_range: Option<CursorRange>,

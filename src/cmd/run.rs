@@ -612,6 +612,7 @@ async fn commit(
         }
         entry.last_run_id = Some(run_id.clone());
         entry.last_committed_at = Some(committed_at);
+        entry.last_run_full = snapshot;
     })
     .await
     .context("saving the watermark")?;

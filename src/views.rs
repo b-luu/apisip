@@ -40,7 +40,7 @@ pub async fn write_all(store: &Store, config: &Config, state: &State) -> Result<
             ("current", current_sql(s, &source, last_run)),
             (
                 "history",
-                history_sql(s, &source, last_run, st.last_committed_at),
+                history_sql(s, &source, last_run, st.last_committed_at, st.last_run_full),
             ),
         ];
         for (kind, sql) in views {
@@ -117,6 +117,7 @@ fn history_sql(
     source: &str,
     last_run: &str,
     committed_at: Option<Timestamp>,
+    last_run_full: bool,
 ) -> Option<String> {
     let key = key_list(s)?;
     if s.mode() == Mode::FullRefresh {
@@ -130,30 +131,71 @@ fn history_sql(
         // A bare literal, not a cast: a cast shifts naive JSONL timestamps by
         // the session time zone.
         let last_run = literal(last_run);
+        let with_file = format!(
+            "{}, filename = '_apisip_file')",
+            source.trim_end_matches(')')
+        );
         let fallback = match committed_at {
             Some(t) => literal(&format!("{t:.6}")),
             None => format!("(select max({EXTRACTED_AT}) from {source})"),
         };
+        // A key missing from a snapshot was deleted: its version ends at that
+        // snapshot, and a later return starts a new version. Only the files
+        // of a full refresh (`run_id=` folders) are snapshots: a stream that
+        // was incremental before also has runs that hold just the changes.
+        // A snapshot is dated by its last page, so it never ends a version
+        // before that version starts. A last run without rows is an empty
+        // snapshot only when it was a full refresh.
+        let emptied_at = match committed_at {
+            Some(_) if last_run_full => format!(
+                "\n      when not exists (from runs where {RUN_ID} = {last_run}) then {fallback}"
+            ),
+            _ => String::new(),
+        };
         return Some(format!(
             "with snapshots as (\n  \
-               select *,\n    \
-                 md5(to_json(struct_pack(*columns(* exclude ({RUN_ID}, {EXTRACTED_AT}))))) as _apisip_hash,\n    \
-                 arg_max({RUN_ID}, {EXTRACTED_AT}) over (partition by {key}) as _apisip_last_seen\n  \
-               from {source}\n  \
+               select * exclude (_apisip_file),\n    \
+                 md5(to_json(struct_pack(*columns(* exclude ({RUN_ID}, {EXTRACTED_AT}, _apisip_file))))) as _apisip_hash,\n    \
+                 arg_max({RUN_ID}, {EXTRACTED_AT}) over (partition by {key}) as _apisip_last_seen,\n    \
+                 split_part(_apisip_file, '/', -2) like 'run_id=%' as _apisip_full\n  \
+               from {with_file}\n  \
                where {EXTRACTED_AT} <= coalesce(\n    \
                  (select max({EXTRACTED_AT}) from {source} where {RUN_ID} = {last_run}),\n    \
                  {fallback})\n\
+             ), runs as (\n  \
+               select {RUN_ID}, max({EXTRACTED_AT}) as _apisip_run_at, bool_and(_apisip_full) as _apisip_run_full\n  \
+               from snapshots group by {RUN_ID}\n\
+             ), numbered as (\n  \
+               select {RUN_ID}, _apisip_run_full,\n    \
+                 count(*) filter (where _apisip_run_full) over (order by _apisip_run_at, {RUN_ID}\n      \
+                   rows unbounded preceding) as _apisip_n,\n    \
+                 min(_apisip_run_at) filter (where _apisip_run_full) over (order by _apisip_run_at, {RUN_ID}\n      \
+                   rows between 1 following and unbounded following) as _apisip_next_at\n  \
+               from runs\n\
              ), changes as (\n  \
-               select *, lag(_apisip_hash) over (partition by {key} order by {EXTRACTED_AT}) as _apisip_prev\n  \
-               from snapshots\n\
+               select *,\n    \
+                 lag(_apisip_hash) over (partition by {key} order by {EXTRACTED_AT}) as _apisip_prev,\n    \
+                 coalesce(max(_apisip_n) over earlier < _apisip_n - _apisip_run_full::int, false) as _apisip_returned,\n    \
+                 max(_apisip_next_at) over earlier as _apisip_left_at,\n    \
+                 case\n      \
+                   when max(_apisip_n) over (partition by {key}) < (select max(_apisip_n) from numbered)\n        \
+                     then max(_apisip_next_at) over (partition by {key}){emptied_at}\n    \
+                 end as _apisip_gone_at\n  \
+               from snapshots join numbered using ({RUN_ID})\n  \
+               window earlier as (partition by {key} order by {EXTRACTED_AT}\n    \
+                 rows between unbounded preceding and 1 preceding)\n\
              ), versions as (\n  \
                select *,\n    \
                  {EXTRACTED_AT} as valid_from,\n    \
-                 lead({EXTRACTED_AT}) over (partition by {key} order by {EXTRACTED_AT}) as valid_to\n  \
+                 coalesce(\n      \
+                   lead(case when _apisip_returned then _apisip_left_at else {EXTRACTED_AT} end)\n        \
+                     over (partition by {key} order by {EXTRACTED_AT}),\n      \
+                   _apisip_gone_at) as valid_to\n  \
                from changes\n  \
-               where _apisip_prev is distinct from _apisip_hash\n\
+               where _apisip_returned or _apisip_prev is distinct from _apisip_hash\n\
              )\n\
-             select * exclude (_apisip_hash, _apisip_prev, _apisip_last_seen),\n  \
+             select * exclude (_apisip_hash, _apisip_last_seen, _apisip_full, _apisip_run_full, _apisip_n,\n    \
+                 _apisip_next_at, _apisip_prev, _apisip_returned, _apisip_left_at, _apisip_gone_at),\n  \
                valid_to is null and _apisip_last_seen = {last_run} as is_current\n\
              from versions"
         ));
@@ -224,7 +266,7 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
         assert!(current.contains(
             r#"partition by "id" order by "meta"."updated_at" desc nulls last, _apisip_extracted_at desc"#
         ));
-        let history = history_sql(&s, &src, "r1", None).unwrap();
+        let history = history_sql(&s, &src, "r1", None, true).unwrap();
         assert!(history.contains(r#"lead("meta"."updated_at") over (partition by "id""#));
     }
 
@@ -238,7 +280,7 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
                 .ends_with("= 'it''s'")
         );
         assert!(
-            history_sql(&s, &src, "r1", None)
+            history_sql(&s, &src, "r1", None, true)
                 .unwrap()
                 .contains("lag(_apisip_hash)")
         );
@@ -250,23 +292,209 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
         let src = read_files("/data", "plans", Format::Jsonl);
         let unbounded = format!("(select max(_apisip_extracted_at) from {src}))");
         let at = "2026-11-08T21:30:00.123456Z".parse().unwrap();
-        let bounded = history_sql(&s, &src, "r1", Some(at)).unwrap();
+        let bounded = history_sql(&s, &src, "r1", Some(at), true).unwrap();
         assert!(
             bounded.contains("'2026-11-08T21:30:00.123456Z')"),
             "{bounded}"
         );
         assert!(!bounded.contains(&unbounded), "{bounded}");
         let at = "2026-11-08T21:30:00.123456789Z".parse().unwrap();
-        let bounded = history_sql(&s, &src, "r1", Some(at)).unwrap();
+        let bounded = history_sql(&s, &src, "r1", Some(at), true).unwrap();
         assert!(
             bounded.contains("'2026-11-08T21:30:00.123456Z')"),
             "{bounded}"
         );
         // A state without a commit time keeps the old bound.
         assert!(
-            history_sql(&s, &src, "r1", None)
+            history_sql(&s, &src, "r1", None, true)
                 .unwrap()
                 .contains(&unbounded)
+        );
+    }
+
+    /// Runs the history view of a full-refresh stream over `runs`: the day it
+    /// ran, whether it was a full refresh, and one `id` + `name` per record,
+    /// each fetched one minute after the previous one. Returns one
+    /// `id name from>to` per version, `*` marking the current ones, with
+    /// `day.minute` times. `None` without duckdb.
+    fn history(
+        format: Format,
+        runs: &[(u32, bool, &str)],
+        last: u32,
+        at: Option<&str>,
+    ) -> Option<String> {
+        let dir = tempfile::tempdir().unwrap();
+        let base = dir.path().display().to_string();
+        let ext = format.extension();
+        let mut sql = String::from("set TimeZone = 'UTC';\n");
+        for (day, full, records) in runs {
+            let mut folder = format!("{base}/plans/dt=2026-01-{day:02}");
+            if *full {
+                folder.push_str(&format!("/run_id=r{day}"));
+            }
+            std::fs::create_dir_all(&folder).unwrap();
+            let rows: Vec<String> = records
+                .split(' ')
+                .enumerate()
+                .map(|(minute, r)| {
+                    let time = match format {
+                        Format::Jsonl => format!("'2026-01-{day:02}T00:{minute:02}:00.000000Z'"),
+                        Format::Parquet => {
+                            format!("timestamptz '2026-01-{day:02} 00:{minute:02}:00Z'")
+                        }
+                    };
+                    format!("({}, '{}', 'r{day}', {time})", &r[..1], &r[1..])
+                })
+                .collect();
+            let options = match format {
+                Format::Jsonl => "format json",
+                Format::Parquet => "format parquet",
+            };
+            sql.push_str(&format!(
+                "copy (from (values {}) t(id, name, {RUN_ID}, {EXTRACTED_AT})) to '{folder}/p.{ext}' ({options});\n",
+                rows.join(", ")
+            ));
+        }
+        let s = stream("name = \"plans\"\npath = \"/plans\"\nprimary_key = \"id\"");
+        let view = history_sql(
+            &s,
+            &read_files(&base, "plans", format),
+            &format!("r{last}"),
+            at.map(|t| t.parse().unwrap()),
+            true,
+        )
+        .unwrap();
+        sql.push_str(&format!(
+            "create view h as {view};\n\
+             select string_agg(id || name || ' ' || strftime(valid_from, '%-d.%-M') || '>' || \
+             coalesce(strftime(valid_to, '%-d.%-M'), '') || if(is_current, '*', ''), ', ' \
+             order by id, valid_from) from h;"
+        ));
+        let out = std::process::Command::new("duckdb")
+            .args(["-list", "-noheader", "-c", &sql])
+            .output();
+        let out = match out {
+            Ok(out) => out,
+            Err(e) if std::env::var_os("APISIP_REQUIRE_DUCKDB").is_some() => {
+                panic!("APISIP_REQUIRE_DUCKDB is set but duckdb cannot run: {e}")
+            }
+            Err(_) => return None,
+        };
+        assert!(
+            out.status.success(),
+            "{}\n{sql}",
+            String::from_utf8_lossy(&out.stderr)
+        );
+        Some(String::from_utf8(out.stdout).unwrap().trim().to_string())
+    }
+
+    #[track_caller]
+    fn assert_history(runs: &[(u32, bool, &str)], last: u32, at: Option<&str>, expected: &str) {
+        for format in [Format::Jsonl, Format::Parquet] {
+            let Some(got) = history(format, runs, last, at) else {
+                return;
+            };
+            assert_eq!(got, expected, "{}", format.extension());
+        }
+    }
+
+    #[test]
+    fn a_key_that_disappears_ends_at_the_first_snapshot_without_it() {
+        // 2 leaves for good, 3 leaves and returns unchanged, 4 leaves and
+        // returns changed, 5 changes in place, 6 leaves last.
+        assert_history(
+            &[
+                (1, true, "1a 2a 3a 4a 5a 6a"),
+                (2, true, "5b 1a 6a"),
+                (3, true, "1a 6a 5b"),
+                (4, true, "1a 3a 4b 5b"),
+            ],
+            4,
+            Some("2026-01-04T01:00:00Z"),
+            "1a 1.0>*, 2a 1.1>2.2, 3a 1.2>2.2, 3a 4.1>*, 4a 1.3>2.2, 4b 4.2>*, \
+             5a 1.4>2.0, 5b 2.0>*, 6a 1.5>4.3",
+        );
+    }
+
+    #[test]
+    fn an_empty_last_snapshot_ends_every_key_at_its_commit_time() {
+        let runs = [(1, true, "1a 2a"), (2, true, "1a")];
+        assert_history(
+            &runs,
+            3,
+            Some("2026-01-03T00:07:00Z"),
+            "1a 1.0>3.7, 2a 1.1>2.0",
+        );
+        // Without a commit time, nothing says when the last keys left.
+        assert_history(&runs, 3, None, "1a 1.0>, 2a 1.1>2.0");
+    }
+
+    #[test]
+    fn an_incremental_run_is_not_a_snapshot() {
+        // Incremental on days 1, 2 and 4: a key missing there did not leave.
+        assert_history(
+            &[
+                (1, false, "1a 2a 3a"),
+                (2, false, "2b"),
+                (3, true, "1a 2b"),
+                (4, false, "2c 4a"),
+                (5, true, "1a 2c"),
+            ],
+            5,
+            None,
+            "1a 1.0>*, 2a 1.1>2.0, 2b 2.0>4.0, 2c 4.0>*, 3a 1.2>3.1, 4a 4.1>5.1",
+        );
+        // 1 is absent from the snapshot of day 2 and back in an incremental run.
+        assert_history(
+            &[
+                (1, true, "1a 2a"),
+                (2, true, "2a"),
+                (3, false, "1a"),
+                (4, true, "1a 2a"),
+            ],
+            4,
+            None,
+            "1a 1.0>2.0, 1a 3.0>*, 2a 1.1>*",
+        );
+    }
+
+    #[test]
+    fn a_run_with_files_in_both_layouts_is_not_a_snapshot() {
+        // Earlier versions replayed records into the folder of the current
+        // mode, not of the mode the run had.
+        assert_history(
+            &[
+                (1, true, "1a 2a 3a"),
+                (2, false, "1b"),
+                (2, true, "2b"),
+                (3, true, "1b 2b 3a"),
+            ],
+            3,
+            None,
+            "1a 1.0>2.0, 1b 2.0>*, 2a 1.1>2.0, 2b 2.0>*, 3a 1.2>*",
+        );
+        // Key 2 comes back in such a run: its gap still shows.
+        assert_history(
+            &[
+                (1, true, "1a 2a"),
+                (2, true, "1a"),
+                (3, false, "1a"),
+                (3, true, "2a"),
+            ],
+            3,
+            None,
+            "1a 1.0>*, 2a 1.1>2.0, 2a 3.0>*",
+        );
+    }
+
+    #[test]
+    fn a_key_fetched_twice_in_one_run_stays_open() {
+        // A page that shifts during the run can return a key again.
+        assert_history(
+            &[(1, true, "1a 2a 1a"), (2, true, "2a 1a 2a")],
+            2,
+            None,
+            "1a 1.0>*, 2a 1.1>*",
         );
     }
 
@@ -276,6 +504,6 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
             "name = \"events\"\npath = \"/events\"\nincremental = { cursor = \"at\", param = \"since\" }",
         );
         assert!(current_sql(&s, "x", "r").is_none());
-        assert!(history_sql(&s, "x", "r1", None).is_none());
+        assert!(history_sql(&s, "x", "r1", None, true).is_none());
     }
 }

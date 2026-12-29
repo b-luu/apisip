@@ -409,7 +409,12 @@ key, plus `all.sql` that creates them all:
 - **`<stream>_current`:** one row per key, its latest version.
 - **`<stream>_history`:** one row per distinct version, with `valid_from`,
   `valid_to` and `is_current`: a type 2 slowly changing dimension. For
-  full-refresh streams, it compares consecutive snapshots.
+  full-refresh streams, it compares consecutive snapshots. A key that is
+  missing from a snapshot was deleted: `valid_to` is the time of the first
+  snapshot without it, and the key gets a new version if it comes back. A
+  quarantined record counts as missing until `replay` restores it. An empty
+  snapshot leaves no file, so it ends the versions only while it is the
+  latest one. An incremental stream cannot see deletions.
 
 ```sh
 duckdb -c ".read data/_apisip/views/all.sql" \
