@@ -4,14 +4,9 @@
 #   `run:`. Only users with write access can dispatch with a tag, and the matrix
 #   comes from `dist plan` over this repository's config. On pull requests only
 #   the plan job runs, and fork PRs get a read-only token.
-# - excessive-permissions: the workflow-level contents: write is what dist needs
-#   to create the release.
 # - unpinned-images: no target sets a container.
 # The ignores cover the whole file: review the release.yml diff after any regeneration.
 rules:
-  excessive-permissions:
-    ignore:
-      - release.yml
   template-injection:
     ignore:
       - release.yml

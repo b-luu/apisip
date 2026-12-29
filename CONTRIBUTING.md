@@ -145,7 +145,9 @@ Maintainers only. Releases follow the conventional commits on `main`.
   dependency. The edits replace both `Install dist` steps with
   `.github/actions/install-dist`, which downloads the pinned dist release and
   checks its SHA-256, and delete the rustup `curl | sh` step that runs only
-  for container builds (no target uses one). `.github/release-edits.patch`
+  for container builds (no target uses one). They also lower the workflow
+  token to `contents: read`, so that only the `host` job, which creates the
+  release, can write to the repository. `.github/release-edits.patch`
   holds these edits and the header comment that lists them.
   `allow-dirty = ["ci"]` in `dist-workspace.toml` stops `dist generate` from
   overwriting them, and stops dist from checking that the workflow matches
@@ -169,6 +171,16 @@ Maintainers only. Releases follow the conventional commits on `main`.
   git add --intent-to-add . && git diff --exit-code
   ```
 
+- The `host` job signs every release file with a GitHub artifact attestation
+  (`github-attestations` in `dist-workspace.toml`). A hand edit also copies the
+  attestation bundle into the release as `apisip.intoto.jsonl`, before the
+  release is created: releases are immutable, so no file can be added later.
+  [SECURITY.md](SECURITY.md#installing) shows how to verify a download.
+- When the `host` job fails before it creates the release, the crate and the tag
+  exist but the GitHub release does not. After a temporary failure, start the
+  workflow again on the tag: `gh workflow run release.yml --ref <tag> -f tag=<tag>`.
+  The tag also fixes the workflow's content, so a bug in `release.yml` itself
+  needs a fix on `main` and a new patch release.
 - Every action in `release.yml` is pinned by commit SHA through
   `github-action-commits`. Dependabot bumps these actions in `release.yml`;
   copy the new SHA into `github-action-commits` on that branch, or the check

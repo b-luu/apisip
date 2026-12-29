@@ -2,8 +2,9 @@
 #
 # It is now edited by hand (allow-dirty = ["ci"] in dist-workspace.toml): dist is
 # installed by the pinned, checksum-verified .github/actions/install-dist
-# instead of `curl | sh`, and the rustup step for container builds is removed,
-# as no target uses a container. CONTRIBUTING.md has the upgrade steps.
+# instead of `curl | sh`, the rustup step for container builds is removed, as no
+# target uses a container, only the host job can write to the repository, and the
+# attestation bundle ships as a release file. CONTRIBUTING.md has the upgrade steps.
 #
 # Copyright 2022-2024, axodotdev
 # SPDX-License-Identifier: MIT or Apache-2.0
@@ -20,7 +21,7 @@
 
 name: Release
 permissions:
-  "contents": "write"
+  "contents": "read"
 
 # This task will run whenever you workflow_dispatch with a tag that looks like a version
 # like "1.0.0", "v0.1.0-prerelease.1", "my-app/0.1.0", "releases/v1.0.0", etc.
@@ -223,6 +224,10 @@ jobs:
     runs-on: "ubuntu-22.04"
     outputs:
       val: ${{ steps.host.outputs.manifest }}
+    permissions:
+      "attestations": "write"
+      "contents": "write"
+      "id-token": "write"
     steps:
       - uses: actions/checkout@3d3c42e5aac5ba805825da76410c181273ba90b1
         with:
@@ -265,6 +270,18 @@ jobs:
         run: |
           # Remove the granular manifests
           rm -f artifacts/*-dist-manifest.json
+      - name: Attest
+        uses: actions/attest@1e69f48acb82d1966a394da916b4c1698aa569d6
+        with:
+          subject-path: |
+            artifacts/*
+        # Last, so that release-edits.patch does not depend on the SHA above
+        id: attest
+      # Releases are immutable: add the bundle before the release is created
+      - name: Add the attestation bundle to the release files
+        env:
+          BUNDLE: ${{ steps.attest.outputs.bundle-path }}
+        run: cp "$BUNDLE" artifacts/apisip.intoto.jsonl
       - name: Create GitHub Release
         env:
           PRERELEASE_FLAG: "${{ fromJson(steps.host.outputs.manifest).announcement_is_prerelease && '--prerelease' || '' }}"

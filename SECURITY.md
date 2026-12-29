@@ -147,5 +147,18 @@ holds every stream's schema in memory at once.
   ```
 
   The checksum detects a corrupted download, not a tampered release, because
-  it comes from the same place. Signed releases are planned
-  ([#35](https://github.com/b-luu/apisip/issues/35)).
+  it comes from the same place.
+- Releases after 0.5.0 are signed with
+  [GitHub artifact attestations](https://docs.github.com/en/actions/concepts/security/artifact-attestations),
+  which prove that this repository's release workflow produced the file.
+  Check a download with the [GitHub CLI](https://cli.github.com), with the
+  version you downloaded in place of `<version>`:
+
+  ```sh
+  gh attestation verify apisip-x86_64-unknown-linux-musl.tar.xz \
+    --repo b-luu/apisip --signer-workflow b-luu/apisip/.github/workflows/release.yml \
+    --source-ref "refs/tags/v<version>"
+  ```
+
+  Each release also carries the attestation bundle as `apisip.intoto.jsonl`,
+  for the `--bundle` option. The shell installer does not check it.
