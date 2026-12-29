@@ -118,7 +118,8 @@ holds every stream's schema in memory at once.
   scheme, host and port goes to the address already in use, whatever its
   class. For downloads through an HTTP proxy, the proxy resolves the host
   name itself and apisip cannot pin the connection to the checked addresses.
-  A redirect target must still resolve to public addresses on this machine.
+  A redirect to another server must still resolve to public addresses on this
+  machine.
 - The parts of API response bodies shown in error messages, and the spec
   text that `init` prints, have their control characters replaced by spaces,
   so they cannot send terminal escape sequences.
