@@ -771,6 +771,11 @@ fn an_uncommitted_snapshot_after_an_empty_one_is_not_in_the_history() {
             return;
         };
         assert_eq!(history, "plan 2", "{format}");
+        assert_eq!(
+            q("plans_history where valid_to is null and").unwrap(),
+            "NULL",
+            "{format}: the empty snapshot ends the version"
+        );
         assert_eq!(q("plans_current where").unwrap(), "NULL", "{format}");
 
         apisip(d).arg("run").assert().success();

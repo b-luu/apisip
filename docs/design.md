@@ -139,7 +139,7 @@ apisip generates the downstream views instead of leaving each user to rebuild th
 - **`<stream>_history.sql`:** a slowly changing dimension type 2 view.
   - It keeps one row per (key, cursor value), so exact duplicates are collapsed.
   - It adds `valid_from` (the cursor), `valid_to` (the next version's cursor, via `lead()`), and `is_current`.
-  - For full-refresh streams, it is derived by comparing consecutive snapshots.
+  - For full-refresh streams, it is derived by comparing consecutive snapshots. A key's version also ends when a snapshot no longer has the key: `valid_to` is then that snapshot's last extraction time, or the commit time when the last snapshot is empty. Runs from a time when the stream was incremental (no `run_id=` folder) hold only changes, so a key missing from them stays open.
 
 The README explains the grain and shows both views. It also shows how to port the same window-function pattern to any warehouse's SQL, and how to load the views in DuckDB. The SQL uses only standard window functions, so it runs nearly unchanged elsewhere.
 

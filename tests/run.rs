@@ -262,7 +262,7 @@ primary_key = "id"
     ) {
         assert_eq!(
             out,
-            "1a:false:false 1a2:true:true 2b:false:true 3x:true:true"
+            "1a:false:false 1a2:true:true 2b:false:false 3x:true:true"
         );
     }
 }
