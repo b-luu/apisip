@@ -163,7 +163,7 @@ fn history_sql(
                  (select max({EXTRACTED_AT}) from {source} where {RUN_ID} = {last_run}),\n    \
                  {fallback})\n\
              ), runs as (\n  \
-               select {RUN_ID}, max({EXTRACTED_AT}) as _apisip_run_at, bool_or(_apisip_full) as _apisip_run_full\n  \
+               select {RUN_ID}, max({EXTRACTED_AT}) as _apisip_run_at, bool_and(_apisip_full) as _apisip_run_full\n  \
                from snapshots group by {RUN_ID}\n\
              ), numbered as (\n  \
                select {RUN_ID},\n    \
@@ -455,6 +455,23 @@ incremental = { cursor = "meta.updated_at", param = "since" }"#,
             4,
             None,
             "1a 1.0>2.0, 1a 3.0>*, 2a 1.1>*",
+        );
+    }
+
+    #[test]
+    fn a_run_with_files_in_both_layouts_is_not_a_snapshot() {
+        // Earlier versions replayed records into the folder of the current
+        // mode, not of the mode the run had.
+        assert_history(
+            &[
+                (1, true, "1a 2a 3a"),
+                (2, false, "1b"),
+                (2, true, "2b"),
+                (3, true, "1b 2b 3a"),
+            ],
+            3,
+            None,
+            "1a 1.0>2.0, 1b 2.0>*, 2a 1.1>2.0, 2b 2.0>*, 3a 1.2>*",
         );
     }
 

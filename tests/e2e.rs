@@ -993,6 +993,46 @@ fn an_empty_stream_does_not_break_the_views() {
 }
 
 #[test]
+fn a_replay_keeps_the_layout_of_the_run_after_a_mode_change() {
+    let mock = Mock::start();
+    for (was_full, manifest) in [(false, true), (true, true), (false, false), (true, false)] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        init(&mock, d, &["--format", "parquet", "--streams", "users"]);
+        let config = d.join("apisip.toml");
+        let incremental = std::fs::read_to_string(&config).unwrap();
+        let mut doc: toml_edit::DocumentMut = incremental.parse().unwrap();
+        for s in doc["streams"].as_array_of_tables_mut().unwrap().iter_mut() {
+            s.remove("incremental");
+        }
+        let full = doc.to_string();
+        let (before, after) = if was_full {
+            (full, incremental)
+        } else {
+            (incremental, full)
+        };
+        // User 13's age is the string "41": without casts, it is quarantined.
+        let no_cast = before.replace("name = \"users\"\n", "name = \"users\"\ncast = \"none\"\n");
+        assert_ne!(no_cast, before);
+        std::fs::write(&config, no_cast).unwrap();
+        apisip(d).arg("run").assert().success();
+        std::fs::write(&config, after).unwrap();
+        if !manifest {
+            std::fs::remove_dir_all(d.join("data/_apisip/runs")).unwrap();
+        }
+        apisip(d).arg("replay").assert().success();
+        let data = files(&d.join("data/users"), "parquet");
+        assert_eq!(data.len(), 2, "{data:?}");
+        for f in &data {
+            let path = f.to_string_lossy();
+            // Without the manifest, the current mode is the only hint.
+            let full = was_full != (!manifest && path.contains("replay-"));
+            assert_eq!(path.contains("/run_id="), full, "{path}");
+        }
+    }
+}
+
+#[test]
 fn an_empty_incremental_run_is_not_an_empty_snapshot() {
     for format in ["jsonl", "parquet"] {
         let mock = Mock::start();

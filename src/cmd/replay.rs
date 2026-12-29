@@ -178,12 +178,21 @@ impl Replay<'_> {
     ) -> Result<()> {
         let name = &s.name;
         let parquet = self.format == Format::Parquet;
-        let snapshot = s.mode() == Mode::FullRefresh;
         let bytes = self.store.get(file).await?.unwrap_or_default();
+        // The file is named after its run.
         let stem = file
             .rsplit_once('/')
             .map_or(file, |(_, f)| f)
             .trim_end_matches(".jsonl");
+        // The mode the run had: the stream may have changed mode since, and
+        // the history view takes a `run_id=` folder for a full snapshot.
+        let snapshot = match self.store.get(&Manifest::path(stem)).await? {
+            Some(b) => serde_json::from_slice::<Manifest>(&b)
+                .ok()
+                .and_then(|m| Some(m.streams.get(name)?.mode == Mode::FullRefresh.label())),
+            None => None,
+        }
+        .unwrap_or(s.mode() == Mode::FullRefresh);
         let tag = format!("replay-{stem}-{}", fnv(&bytes));
         // One writer per data folder: records go back to their run's folder.
         let mut writers: BTreeMap<String, DataWriter> = BTreeMap::new();
