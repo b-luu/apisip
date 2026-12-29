@@ -65,6 +65,8 @@ prebuilt binary for Linux (x86_64, aarch64) or macOS (Intel, Apple silicon):
 curl --proto '=https' --tlsv1.2 -LsSf https://github.com/b-luu/apisip/releases/latest/download/apisip-installer.sh | sh
 ```
 
+[SECURITY.md](SECURITY.md#installing) shows how to verify a downloaded archive.
+
 From a clone of this repository:
 
 ```sh
