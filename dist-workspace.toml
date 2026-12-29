@@ -18,10 +18,14 @@ hosting = "github"
 # release-plz pushes the tag with GITHUB_TOKEN, which does not start tag-triggered
 # workflows; its workflow dispatches this one instead
 dispatch-releases = true
+# Sign every release file with a GitHub artifact attestation. The host job signs them just before it
+# creates the release, so the build jobs, which run dependency code, never hold the signing permission
+github-attestations = true
+github-attestations-phase = "host"
 # Whether to install an updater program
 install-updater = false
 # The repo requires every action to be pinned by commit SHA
-github-action-commits = { "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9", "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333" }
+github-action-commits = { "actions/checkout" = "3d3c42e5aac5ba805825da76410c181273ba90b1", "actions/upload-artifact" = "cf430e030ddbb5b0abf93d22962f4752f3646cd9", "actions/download-artifact" = "9000827ccba6bdab643e8b6fd33ac0654aef8333", "actions/attest" = "1e69f48acb82d1966a394da916b4c1698aa569d6" }
 # release.yml carries hand edits that `dist generate` would undo (see CONTRIBUTING.md)
 allow-dirty = ["ci"]
 
