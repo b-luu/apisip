@@ -176,6 +176,11 @@ Maintainers only. Releases follow the conventional commits on `main`.
   attestation bundle into the release as `apisip.intoto.jsonl`, before the
   release is created: releases are immutable, so no file can be added later.
   [SECURITY.md](SECURITY.md#installing) shows how to verify a download.
+- When the `host` job fails before it creates the release, the crate and the tag
+  exist but the GitHub release does not. After a temporary failure, start the
+  workflow again on the tag: `gh workflow run release.yml --ref <tag> -f tag=<tag>`.
+  The tag also fixes the workflow's content, so a bug in `release.yml` itself
+  needs a fix on `main` and a new patch release.
 - Every action in `release.yml` is pinned by commit SHA through
   `github-action-commits`. Dependabot bumps these actions in `release.yml`;
   copy the new SHA into `github-action-commits` on that branch, or the check
