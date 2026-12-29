@@ -63,6 +63,9 @@ const SPEC_MAX_BYTES: u64 = 64 * 1024 * 1024;
 /// Longest spec download, body included, as for one API request.
 const SPEC_TIMEOUT: Duration = Duration::from_secs(300);
 
+/// Most redirects one spec download follows.
+const SPEC_MAX_REDIRECTS: usize = 10;
+
 /// Fetches a spec from a URL, connecting to the addresses in `pins` for their
 /// hosts, or reads it from a file relative to `base_dir`.
 pub async fn fetch_text(
@@ -94,21 +97,8 @@ async fn fetch_url(
     display_url.set_fragment(None);
     let shown = crate::http::masked_url(&display_url, &[]);
     let download = async {
-        let mut builder = reqwest::Client::builder();
-        for (host, addrs) in pins {
-            builder = builder.resolve_to_addrs(host, addrs);
-        }
-        let resp = builder
-            .user_agent(concat!("apisip/", env!("CARGO_PKG_VERSION")))
-            .build()?
-            .get(url)
-            .header(
-                "accept",
-                "application/json, application/yaml;q=0.9, */*;q=0.5",
-            )
-            .send()
+        let resp = follow(url, pins.to_vec())
             .await
-            .map_err(reqwest::Error::without_url)
             .with_context(|| format!("fetching spec {shown}"))?;
         let status = resp.status();
         if !status.is_success() {
@@ -130,6 +120,58 @@ async fn fetch_url(
              and pass its path"
         ),
     }
+}
+
+/// Requests `url` and follows its redirects. Each hop has its own client, which
+/// connects only to the addresses checked for that hop.
+async fn follow(
+    mut url: reqwest::Url,
+    mut pins: Vec<(String, Vec<SocketAddr>)>,
+) -> Result<reqwest::Response> {
+    for _ in 0..=SPEC_MAX_REDIRECTS {
+        let mut builder = reqwest::Client::builder();
+        for (host, addrs) in &pins {
+            builder = builder.resolve_to_addrs(host, addrs);
+        }
+        let resp = builder
+            .user_agent(concat!("apisip/", env!("CARGO_PKG_VERSION")))
+            .redirect(reqwest::redirect::Policy::none())
+            .build()?
+            .get(url.clone())
+            .header(
+                "accept",
+                "application/json, application/yaml;q=0.9, */*;q=0.5",
+            )
+            .send()
+            .await
+            .map_err(reqwest::Error::without_url)?;
+        let location = match resp.status().as_u16() {
+            301 | 302 | 303 | 307 | 308 => resp.headers().get(reqwest::header::LOCATION),
+            _ => None,
+        };
+        let Some(location) = location else {
+            return Ok(resp);
+        };
+        let mut next = url
+            .join(&String::from_utf8_lossy(location.as_bytes()))
+            .context("invalid redirect URL")?;
+        if next.origin() == url.origin() {
+            // The same server, at the address just used, so a new DNS answer
+            // cannot move it. It gets the credentials of the spec URL again.
+            if pins.is_empty()
+                && let (Some(url::Host::Domain(host)), Some(addr)) =
+                    (url.host(), resp.remote_addr())
+            {
+                pins = vec![(host.to_string(), vec![SocketAddr::new(addr.ip(), 0)])];
+            }
+            let _ = next.set_username(url.username());
+            let _ = next.set_password(url.password());
+        } else {
+            pins = crate::http::address::redirect_pins(&next)?;
+        }
+        url = next;
+    }
+    bail!("too many redirects")
 }
 
 /// Nodes past which one `Spec::inline` call follows no more refs. GitHub's largest
@@ -1138,6 +1180,112 @@ mod tests {
         assert!(
             !err.contains("demo-user") && !err.contains("demo-pass") && !err.contains("demo-token"),
             "spec timeout error exposed URL credentials"
+        );
+    }
+
+    /// Mounts a redirect from `from` on `server`.
+    async fn redirect(server: &wiremock::MockServer, status: u16, from: &str, to: &str) {
+        use wiremock::{Mock, ResponseTemplate, matchers::path};
+        Mock::given(path(from))
+            .respond_with(ResponseTemplate::new(status).insert_header("location", to))
+            .mount(server)
+            .await;
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_non_public_address_is_refused() {
+        let target = spec_server(b"{}".to_vec(), Duration::ZERO).await;
+        let port = target.address().port();
+        crate::http::address::FAKE_DNS.with_borrow_mut(|f| {
+            f.insert("inside.invalid".into(), vec![*target.address()]);
+            f.insert(
+                "mixed.invalid".into(),
+                vec!["93.184.216.34:0".parse().unwrap(), *target.address()],
+            );
+        });
+        for (to, why) in [
+            (target.uri(), "127.0.0.1 is a loopback address"),
+            (
+                format!("http://inside.invalid:{port}/x?sig=demo-sig"),
+                "127.0.0.1 is a loopback address",
+            ),
+            (
+                format!("http://mixed.invalid:{port}/"),
+                "127.0.0.1 is a loopback address",
+            ),
+            (
+                "http://169.254.169.254/latest/meta-data".into(),
+                "169.254.169.254 is a link-local address",
+            ),
+            ("http://[fd00::1]/".into(), "fd00::1 is a private address"),
+            ("file:///etc/passwd".into(), "a URL with no host"),
+        ] {
+            let server = wiremock::MockServer::start().await;
+            redirect(&server, 302, "/openapi.json", &to).await;
+            let err = fetch_pinned_spec(&server, SPEC_MAX_BYTES, SPEC_TIMEOUT)
+                .await
+                .unwrap_err();
+            let err = format!("{err:#}");
+            assert!(
+                err.contains("refused a redirect to") && err.contains(why),
+                "{to}: {err}"
+            );
+            assert!(!err.contains("demo-"), "{err}");
+        }
+        assert!(target.received_requests().await.unwrap().is_empty());
+    }
+
+    #[tokio::test]
+    async fn a_redirect_to_a_public_address_connects_to_the_checked_one() {
+        // The broadcast address counts as public, and a connection to it fails
+        // at once without the network. `.invalid` never resolves through the
+        // system, so without the pin the error would be a DNS one.
+        crate::http::address::FAKE_DNS.with_borrow_mut(|f| {
+            f.insert(
+                "public.invalid".into(),
+                vec!["255.255.255.255:0".parse().unwrap()],
+            );
+        });
+        let server = wiremock::MockServer::start().await;
+        redirect(&server, 302, "/openapi.json", "http://public.invalid/spec").await;
+        let err = fetch_pinned_spec(&server, SPEC_MAX_BYTES, SPEC_TIMEOUT)
+            .await
+            .unwrap_err();
+        let err = format!("{err:#}");
+        assert!(err.contains("tcp connect error"), "{err}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_on_the_same_server_is_followed_with_the_credentials() {
+        use wiremock::{Mock, ResponseTemplate, matchers};
+        let server = wiremock::MockServer::start().await;
+        redirect(&server, 301, "/a", "/b").await;
+        redirect(&server, 302, "/b", "c").await;
+        redirect(&server, 303, "/c", "/d").await;
+        redirect(&server, 307, "/d", "/e").await;
+        let port = server.address().port();
+        redirect(&server, 308, "/e", &format!("http://localhost:{port}/f")).await;
+        Mock::given(matchers::path("/f"))
+            .and(matchers::basic_auth("demo-user", "demo-pass"))
+            .respond_with(ResponseTemplate::new(200).set_body_string("{}"))
+            .mount(&server)
+            .await;
+        let url = format!("http://demo-user:demo-pass@localhost:{port}/a");
+        let text = fetch_text(&url, Path::new("."), &[]).await.unwrap();
+        assert_eq!(text, "{}");
+    }
+
+    #[tokio::test]
+    async fn a_redirect_loop_ends() {
+        let server = wiremock::MockServer::start().await;
+        redirect(&server, 302, "/openapi.json", "/openapi.json").await;
+        let err = fetch_pinned_spec(&server, SPEC_MAX_BYTES, SPEC_TIMEOUT)
+            .await
+            .unwrap_err();
+        assert!(format!("{err:#}").contains("too many redirects"), "{err:#}");
+        assert_eq!(
+            server.received_requests().await.unwrap().len(),
+            SPEC_MAX_REDIRECTS + 1
         );
     }
 }

@@ -2,13 +2,14 @@
 //! host name resolves to a public, private, loopback or link-local address.
 //! `run` and `check` resolve it once, refuse a class that changed, and
 //! connect only to the addresses they checked. `update` does the same for
-//! the host it downloads the spec from.
+//! the host it downloads the spec from, and a redirect of that download must
+//! lead to a public address.
 
 use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use anyhow::{Context, Result, bail};
-use url::Host;
+use url::{Host, Url};
 
 use crate::auth::resolve_token_url;
 use crate::cmd::printable;
@@ -371,6 +372,34 @@ pub fn spec_pins(spec: &str, source: &Source) -> Result<Vec<(String, Vec<SocketA
     let addrs = lookup(&host)?;
     check(&host, want, &addrs)?;
     Ok(vec![(host, addrs)])
+}
+
+/// The checked addresses of the host a spec download is redirected to, none
+/// for an IP literal. Fails unless every address is public.
+pub fn redirect_pins(to: &Url) -> Result<Vec<(String, Vec<SocketAddr>)>> {
+    let (addrs, pins) = match to.host() {
+        Some(Host::Domain(d)) => {
+            let addrs = lookup(d)?;
+            (addrs.clone(), vec![(d.to_string(), addrs)])
+        }
+        Some(Host::Ipv4(ip)) => (vec![(ip, 0).into()], vec![]),
+        Some(Host::Ipv6(ip)) => (vec![(ip, 0).into()], vec![]),
+        None => bail!("refused a redirect to a URL with no host"),
+    };
+    if let Some(a) = addrs
+        .iter()
+        .find(|a| classify(a.ip()) != AddressClass::Public)
+    {
+        bail!(
+            "refused a redirect to {}: {} is a {} address, and a spec download follows \
+             redirects to another server only at a public address: if you trust the \
+             target, pass its URL as the spec, or save the spec to a file and pass its path",
+            super::shown_origin(to),
+            a.ip(),
+            classify(a.ip())
+        );
+    }
+    Ok(pins)
 }
 
 fn warn_unrecorded(host: &str) {
