@@ -124,6 +124,7 @@ dependencies = [
  "dotenvy",
  "flate2",
  "futures",
+ "hyper-util",
  "inquire",
  "jiff",
  "libc",

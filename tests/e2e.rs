@@ -606,6 +606,100 @@ fn an_address_class_entry_never_checked_is_warned_about() {
     }
 }
 
+#[test]
+fn a_proxy_that_bypasses_the_address_check_is_warned_about() {
+    const API: &str = "warning: requests to localhost go through an HTTP proxy";
+    const SPEC: &str = "warning: the spec download from localhost goes through an HTTP proxy";
+    let mock = Mock::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // The mock API answers requests in proxy form too, so it is its own proxy.
+    let run = |args: &[&str], proxy: &str, no_proxy: &str| {
+        let mut c = apisip(d);
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            c.env_remove(var).env_remove(var.to_lowercase());
+        }
+        let a = c
+            .args(args)
+            .env("MOCKSHOP_TOKEN", mock::TOKEN)
+            .env(proxy, &mock.base)
+            .env("NO_PROXY", no_proxy)
+            .assert()
+            .success();
+        stderr(&a)
+    };
+    let spec = mock.spec_url().replace("127.0.0.1", "localhost");
+    let init = ["init", "--yes", &spec, "--auth", "bearerAuth", "--streams"];
+    let err = run(&[&init[..], &["users"]].concat(), "HTTP_PROXY", "");
+    assert!(err.contains(SPEC), "{err}");
+
+    // The spec names the mock by its IP address, which has no class to check.
+    let config = d.join("apisip.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    let text = text.replace("127.0.0.1", "localhost");
+    std::fs::write(&config, &text).unwrap();
+    assert!(text.contains("localhost = \"loopback\""), "{text}");
+
+    for cmd in ["check", "run"] {
+        let err = run(&[cmd], "HTTP_PROXY", "");
+        assert_eq!(err.matches(API).count(), 1, "{cmd}: {err}");
+        // Neither a host in NO_PROXY nor a proxy for https is concerned.
+        for (proxy, no_proxy) in [("HTTP_PROXY", "localhost"), ("HTTPS_PROXY", "")] {
+            let err = run(&[cmd], proxy, no_proxy);
+            assert!(!err.contains("HTTP proxy"), "{cmd} {proxy}: {err}");
+        }
+    }
+    let err = run(&["update", "--yes"], "HTTP_PROXY", "");
+    assert!(err.contains(SPEC), "{err}");
+    let err = run(&["update", "--yes"], "HTTP_PROXY", "localhost");
+    assert!(!err.contains("HTTP proxy"), "{err}");
+}
+
+#[test]
+fn a_proxied_token_url_is_warned_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#;
+    std::fs::write(d.join("spec.json"), spec).unwrap();
+    std::fs::write(
+        d.join("apisip.toml"),
+        r#"[source]
+spec = "spec.json"
+base_url = "https://127.0.0.1:9"
+address_class = { localhost = "loopback" }
+[source.auth]
+type = "oauth2_client_credentials"
+token_url = "http://localhost:9/token"
+client_id = "id"
+client_secret = "secret"
+[source.retry]
+max_tries = 1
+[destination]
+url = "file://data"
+[[streams]]
+name = "x"
+path = "/x"
+"#,
+    )
+    .unwrap();
+    for (proxy, warned) in [("HTTP_PROXY", 1), ("HTTPS_PROXY", 0)] {
+        let mut c = apisip(d);
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            c.env_remove(var).env_remove(var.to_lowercase());
+        }
+        // Nothing listens there: the warning comes before any request.
+        let a = c
+            .arg("check")
+            .env(proxy, "http://demo-user:demo-pass@127.0.0.1:9")
+            .assert()
+            .failure();
+        let err = stderr(&a);
+        let warning = "warning: requests to localhost go through an HTTP proxy";
+        assert_eq!(err.matches(warning).count(), warned, "{proxy}: {err}");
+        assert!(!err.contains("demo-"), "{err}");
+    }
+}
+
 /// Fail points exist in debug builds only.
 #[cfg(debug_assertions)]
 #[test]
