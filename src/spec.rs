@@ -71,6 +71,7 @@ pub async fn fetch_text(
     pins: &[(String, Vec<SocketAddr>)],
 ) -> Result<String> {
     if src.starts_with("http://") || src.starts_with("https://") {
+        crate::http::address::warn_proxied_spec(src);
         fetch_url(src, pins, SPEC_MAX_BYTES, SPEC_TIMEOUT).await
     } else {
         let path = src.strip_prefix("file://").unwrap_or(src);

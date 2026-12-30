@@ -282,7 +282,10 @@ cast = "lossless"                 # default; "exact" or "none" for stricter typi
   a host outside the base, token and spec URLs. A recorded host is resolved
   once per run, so a name that does not resolve
   fails the run at the start, and the run keeps the addresses it checked
-  until it ends. Write host names in lowercase.
+  until it ends. Write host names in lowercase. Behind an HTTP proxy
+  (`HTTP_PROXY`, `HTTPS_PROXY` or `ALL_PROXY`), the proxy resolves the name
+  itself, so none of this protects the connection: apisip warns and continues.
+  To connect directly and keep the check, add the host to `NO_PROXY`.
 - **S3:** the standard variables `AWS_ACCESS_KEY_ID`, `AWS_SECRET_ACCESS_KEY`,
   `AWS_REGION`, and `AWS_ENDPOINT_URL` for S3-compatible stores (R2, Garage,
   SeaweedFS, Ceph...). `init` asks for them when the destination is `s3://`.

@@ -105,7 +105,9 @@ holds every stream's schema in memory at once.
   literals, whose class cannot change; host names written with `${VAR}`,
   so that the value never lands in `apisip.toml`; hosts with no recorded
   class, for which `run` and `check` print a warning; and requests sent
-  through an HTTP proxy, which resolves the name itself.
+  through an HTTP proxy, which resolves the name itself. `run` and `check`
+  warn when a host with a recorded class is reached through a proxy; a host
+  in `NO_PROXY` is reached directly and keeps the check.
 - The spec URL host gets the same check when the spec is downloaded again:
   `init` records its class with the others, and `update` (or a command that
   finds no spec snapshot in `.apisip/`) refuses to download the spec when
@@ -113,7 +115,8 @@ holds every stream's schema in memory at once.
   give it, as `update --spec` does for a new host, which it then records.
   A redirect from the spec URL may go to another host without a class
   check. For downloads through an HTTP proxy, the proxy resolves the host
-  name itself and apisip cannot pin the connection to the checked addresses.
+  name itself and apisip cannot pin the connection to the checked addresses:
+  every command that downloads the spec this way prints a warning.
 - The parts of API response bodies shown in error messages, and the spec
   text that `init` prints, have their control characters replaced by spaces,
   so they cannot send terminal escape sequences.

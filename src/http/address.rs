@@ -8,6 +8,7 @@ use std::collections::BTreeMap;
 use std::net::{IpAddr, SocketAddr, ToSocketAddrs};
 
 use anyhow::{Context, Result, bail};
+use hyper_util::client::proxy::matcher::Matcher;
 use url::Host;
 
 use crate::auth::resolve_token_url;
@@ -67,10 +68,9 @@ fn host_names(source: &Source) -> Result<Vec<String>> {
         .collect())
 }
 
-/// Each host name `source` connects to, with whether it is written with
-/// `${VAR}`. IP literals are left out, except those from a `${VAR}`, which
-/// only `unused` reads, so that it never shows them.
-fn domain_hosts(source: &Source) -> Result<Vec<(String, bool)>> {
+/// The `base_url` and, for OAuth2, the `token_url`, each filled and with the
+/// text its host is written in.
+fn api_urls(source: &Source) -> Result<Vec<(&str, url::Url)>> {
     let mut urls = vec![(
         source.base_url.as_str(),
         super::parse_base(&source.base_url)?,
@@ -94,8 +94,15 @@ fn domain_hosts(source: &Source) -> Result<Vec<(String, bool)>> {
             urls.push((raw, url));
         }
     }
+    Ok(urls)
+}
+
+/// Each host name `source` connects to, with whether it is written with
+/// `${VAR}`. IP literals are left out, except those from a `${VAR}`, which
+/// only `unused` reads, so that it never shows them.
+fn domain_hosts(source: &Source) -> Result<Vec<(String, bool)>> {
     let mut hosts: Vec<(String, bool)> = Vec::new();
-    for (raw, url) in urls {
+    for (raw, url) in api_urls(source)? {
         let var = authority(raw).contains("${");
         let host = match url.host() {
             Some(Host::Domain(d)) => d.to_string(),
@@ -340,12 +347,23 @@ pub fn pinned(source: &Source) -> Result<Vec<(String, Vec<SocketAddr>)>> {
     for warning in unused(source, &hosts) {
         eprintln!("{warning}");
     }
+    let urls = api_urls(source)?;
     let mut out = Vec::new();
     for (host, _) in hosts.into_iter().filter(|(_, var)| !var) {
         let Some(want) = recorded(source, &host) else {
             warn_unrecorded(&host);
             continue;
         };
+        if urls
+            .iter()
+            .any(|(_, u)| u.host_str() == Some(&host) && proxied(u))
+        {
+            eprintln!(
+                "warning: requests to {host} go through an HTTP proxy, which resolves the \
+                 name itself, so apisip cannot hold them to the addresses it checked: \
+                 address_class does not protect this host"
+            );
+        }
         let addrs = lookup(&host)?;
         check(&host, want, &addrs)?;
         out.push((host, addrs));
@@ -371,6 +389,26 @@ pub fn spec_pins(spec: &str, source: &Source) -> Result<Vec<(String, Vec<SocketA
     let addrs = lookup(&host)?;
     check(&host, want, &addrs)?;
     Ok(vec![(host, addrs)])
+}
+
+/// Whether the HTTP client sends a request to `url` through a proxy, by the
+/// rules reqwest applies to the proxy variables and `NO_PROXY`.
+fn proxied(url: &url::Url) -> bool {
+    url.as_str()
+        .parse()
+        .is_ok_and(|uri| Matcher::from_system().intercept(&uri).is_some())
+}
+
+/// Warns when the spec is downloaded through a proxy.
+pub fn warn_proxied_spec(spec: &str) {
+    if let Some(host) = spec_host(spec)
+        && url::Url::parse(spec).is_ok_and(|u| proxied(&u))
+    {
+        eprintln!(
+            "warning: the spec download from {host} goes through an HTTP proxy, which \
+             resolves the name itself, so apisip cannot check the address it reaches"
+        );
+    }
 }
 
 fn warn_unrecorded(host: &str) {
