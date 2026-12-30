@@ -116,7 +116,8 @@ holds every stream's schema in memory at once.
   A redirect from the spec URL may go to another host without a class
   check. For downloads through an HTTP proxy, the proxy resolves the host
   name itself and apisip cannot pin the connection to the checked addresses:
-  every command that downloads the spec this way prints a warning.
+  a command that downloads the spec prints a warning when the spec URL itself
+  is reached through a proxy, but not when only a redirect target is.
 - The parts of API response bodies shown in error messages, and the spec
   text that `init` prints, have their control characters replaced by spaces,
   so they cannot send terminal escape sequences.

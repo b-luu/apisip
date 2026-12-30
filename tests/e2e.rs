@@ -655,6 +655,51 @@ fn a_proxy_that_bypasses_the_address_check_is_warned_about() {
     assert!(!err.contains("HTTP proxy"), "{err}");
 }
 
+#[test]
+fn a_proxied_token_url_is_warned_about() {
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    let spec = r#"{"openapi":"3.0.0","info":{"title":"t","version":"1"},"paths":{}}"#;
+    std::fs::write(d.join("spec.json"), spec).unwrap();
+    std::fs::write(
+        d.join("apisip.toml"),
+        r#"[source]
+spec = "spec.json"
+base_url = "https://127.0.0.1:9"
+address_class = { localhost = "loopback" }
+[source.auth]
+type = "oauth2_client_credentials"
+token_url = "http://localhost:9/token"
+client_id = "id"
+client_secret = "secret"
+[source.retry]
+max_tries = 1
+[destination]
+url = "file://data"
+[[streams]]
+name = "x"
+path = "/x"
+"#,
+    )
+    .unwrap();
+    for (proxy, warned) in [("HTTP_PROXY", 1), ("HTTPS_PROXY", 0)] {
+        let mut c = apisip(d);
+        for var in ["HTTP_PROXY", "HTTPS_PROXY", "ALL_PROXY", "NO_PROXY"] {
+            c.env_remove(var).env_remove(var.to_lowercase());
+        }
+        // Nothing listens there: the warning comes before any request.
+        let a = c
+            .arg("check")
+            .env(proxy, "http://demo-user:demo-pass@127.0.0.1:9")
+            .assert()
+            .failure();
+        let err = stderr(&a);
+        let warning = "warning: requests to localhost go through an HTTP proxy";
+        assert_eq!(err.matches(warning).count(), warned, "{proxy}: {err}");
+        assert!(!err.contains("demo-"), "{err}");
+    }
+}
+
 /// Fail points exist in debug builds only.
 #[cfg(debug_assertions)]
 #[test]
