@@ -538,6 +538,40 @@ fn inspect_reads_the_destination_without_the_api() {
 }
 
 #[test]
+fn inspect_shows_a_stream_that_failed_on_max_pages() {
+    let mock = Mock::start();
+    let dir = tempfile::tempdir().unwrap();
+    let d = dir.path();
+    // users has 3 pages, plans 2: only users goes past the cap.
+    init(&mock, d, &["--streams", "users,plans"]);
+    let config = d.join("apisip.toml");
+    let text = std::fs::read_to_string(&config).unwrap();
+    std::fs::write(
+        &config,
+        text.replace("max_pages = 1000\n", "max_pages = 2\n"),
+    )
+    .unwrap();
+    apisip(d).arg("run").assert().failure();
+
+    let out = stdout(&apisip(d).arg("inspect").assert().success());
+    let row = |name: &str| {
+        out.lines()
+            .find(|l| l.starts_with(&format!("{name} ")))
+            .unwrap_or_else(|| panic!("no {name} row: {out}"))
+            .split_whitespace()
+            .collect::<Vec<_>>()
+            .join(" ")
+    };
+    assert!(row("users").contains(" failed 2 "), "{out}");
+    assert!(row("plans").contains(" ok 2 "), "{out}");
+
+    let out = stdout(&apisip(d).args(["inspect", "users"]).assert().success());
+    assert!(out.contains(" failed "), "{out}");
+    assert!(out.contains(" 2 pages, "), "{out}");
+    assert!(out.contains("has more than max_pages = 2 pages"), "{out}");
+}
+
+#[test]
 fn check_explains_a_missing_token() {
     let mock = Mock::start();
     let dir = tempfile::tempdir().unwrap();
