@@ -923,6 +923,80 @@ fn update_refuses_a_spec_host_whose_address_class_changed() {
 }
 
 #[test]
+fn update_without_a_snapshot_downloads_the_spec_once_and_warns_about_auth() {
+    use wiremock::matchers::{method, path};
+    let rt = tokio::runtime::Runtime::new().unwrap();
+    let server = rt.block_on(wiremock::MockServer::start());
+    // Serving another spec also resets the request count.
+    let serve = |schemes: serde_json::Value| {
+        let spec = serde_json::json!({
+            "openapi": "3.0.0",
+            "info": {"title": "t", "version": "1"},
+            "servers": [{"url": format!("{}/v1", server.uri())}],
+            "components": {"securitySchemes": schemes},
+            "security": [{"key": []}],
+            "paths": {"/items": {"get": {"responses": {"200": {"description": "ok",
+                "content": {"application/json": {"schema": {"type": "array",
+                    "items": {"type": "object"}}}}}}}}}
+        });
+        rt.block_on(async {
+            server.reset().await;
+            wiremock::Mock::given(method("GET"))
+                .and(path("/openapi.json"))
+                .respond_with(wiremock::ResponseTemplate::new(200).set_body_json(spec))
+                .mount(&server)
+                .await;
+        });
+    };
+    let downloads = || rt.block_on(server.received_requests()).unwrap().len();
+    let key = serde_json::json!({"type": "apiKey", "in": "header", "name": "X-Key"});
+    let warning = "cannot tell whether the auth schemes changed";
+
+    let dir = tempfile::tempdir().unwrap();
+    serve(serde_json::json!({"key": key}));
+    apisip(dir.path())
+        .args(["init", &format!("{}/openapi.json", server.uri()), "--yes"])
+        .assert()
+        .success();
+    serve(serde_json::json!({"key": key, "token": {"type": "http", "scheme": "bearer"}}));
+
+    // With the snapshot, the added scheme is reported.
+    apisip(dir.path())
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Auth scheme added: token"))
+        .stderr(predicate::str::contains(warning).not());
+    assert_eq!(downloads(), 1);
+
+    let snapshot = dir.path().join(".apisip/spec.json");
+    std::fs::write(&snapshot, "{").unwrap();
+    apisip(dir.path())
+        .args(["update", "--check"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(warning));
+    assert_eq!(downloads(), 2);
+
+    std::fs::remove_file(&snapshot).unwrap();
+    apisip(dir.path())
+        .args(["update", "--yes"])
+        .assert()
+        .success()
+        .stderr(predicate::str::contains(warning));
+    assert_eq!(downloads(), 3, "one download per update");
+
+    // That update wrote a new snapshot, so the next one compares again.
+    serve(serde_json::json!({"key": key}));
+    apisip(dir.path())
+        .args(["update", "--check"])
+        .assert()
+        .code(1)
+        .stdout(predicate::str::contains("Auth scheme removed: token"))
+        .stderr(predicate::str::contains(warning).not());
+}
+
+#[test]
 fn update_rewrites_durations_in_the_old_syntax_and_nothing_else() {
     let dir = tempfile::tempdir().unwrap();
     apisip(dir.path())

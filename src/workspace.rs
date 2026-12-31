@@ -138,13 +138,21 @@ impl Workspace {
     /// The spec used for schemas at run time: the snapshot `init`/`update`
     /// stored, so runs do not depend on the network or on spec changes.
     pub(crate) async fn load_spec(&self, config: &Config) -> Result<Spec> {
-        let snap = self.spec_snapshot_path();
-        if snap.exists() {
-            let text = std::fs::read_to_string(&snap)?;
-            return Spec::parse(&text, &config.source.spec);
+        if let Some(spec) = self.read_spec_snapshot(config)? {
+            return Ok(spec);
         }
         let pins = crate::http::address::spec_pins(&config.source.spec, &config.source)?;
         Spec::load(&config.source.spec, &self.dir, &pins).await
+    }
+
+    /// The stored snapshot, or `None` when there is none. Never downloads.
+    pub(crate) fn read_spec_snapshot(&self, config: &Config) -> Result<Option<Spec>> {
+        let snap = self.spec_snapshot_path();
+        if !snap.exists() {
+            return Ok(None);
+        }
+        let text = std::fs::read_to_string(&snap)?;
+        Spec::parse(&text, &config.source.spec).map(Some)
     }
 
     pub(crate) fn save_meta(&self, spec: &Spec, baseline: &str) -> Result<()> {
