@@ -273,7 +273,9 @@ cast = "lossless"                 # default; "exact" or "none" for stricter typi
 - **Addresses:** `init` records whether each host in `base_url`,
   `token_url` and the spec URL resolves to a public, private, loopback or
   link-local address, for example `address_class = { "api.example.com" = "public" }`. `update`
-  records the class of a new host the same way. `run` and
+  records the class of a new host the same way. A host that resolves to
+  addresses of several classes is not recorded: `init` says so, and you can
+  add the entry once the host resolves to one class. `run` and
   `check` refuse a host that now resolves to another class, and connect only
   to the addresses they checked; `update` does the same for the spec URL
   host before it downloads the spec. When the change is intended, edit the

@@ -242,7 +242,8 @@ pub async fn run(ws: &Workspace, o: InitOptions) -> Result<()> {
         streams,
     };
     config.validate()?;
-    config.source.address_class = crate::http::address::record(&config.source);
+    let (classes, class_warnings) = crate::http::address::record(&config.source);
+    config.source.address_class = classes;
 
     let baseline = det.baseline(&config.source);
     write_files(
@@ -255,7 +256,7 @@ pub async fn run(ws: &Workspace, o: InitOptions) -> Result<()> {
         &auth_vars,
     )?;
     print_summary(ws, &spec, &det, &config, &auth_vars, &env_updates);
-    for w in super::shadow_warnings(ws) {
+    for w in class_warnings.into_iter().chain(super::shadow_warnings(ws)) {
         eprintln!("{w}");
     }
     Ok(())

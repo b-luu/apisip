@@ -225,16 +225,40 @@ fn class_of(addrs: &[SocketAddr]) -> Option<AddressClass> {
         .then_some(first)
 }
 
-/// What `init` writes to `address_class`. A host that does not resolve, or
-/// resolves to addresses of several classes, is left out.
-pub fn record(source: &Source) -> BTreeMap<String, AddressClass> {
-    let mut out = BTreeMap::new();
+/// What `init` writes to `address_class`, and a warning for each host that
+/// resolves to addresses of several classes. Such a host is left out, as is
+/// one that does not resolve.
+pub fn record(source: &Source) -> (BTreeMap<String, AddressClass>, Vec<String>) {
+    let (mut out, mut warnings) = (BTreeMap::new(), Vec::new());
     for host in recorded_hosts(source).unwrap_or_default() {
-        if let Some(class) = lookup(&host).ok().and_then(|a| class_of(&a)) {
+        let Ok(addrs) = lookup(&host) else { continue };
+        if let Some(class) = class_of(&addrs) {
             out.insert(host, class);
+        } else {
+            warnings.push(mixed(&host, &addrs));
         }
     }
-    out
+    (out, warnings)
+}
+
+/// Why `init` records no class for `host`, with one address of each class,
+/// and how to set the entry by hand.
+fn mixed(host: &str, addrs: &[SocketAddr]) -> String {
+    let mut seen: Vec<(AddressClass, IpAddr)> = Vec::new();
+    for ip in addrs.iter().map(SocketAddr::ip) {
+        let class = classify(ip);
+        if !seen.iter().any(|(c, _)| *c == class) {
+            seen.push((class, ip));
+        }
+    }
+    let found: Vec<String> = seen.iter().map(|(c, ip)| format!("{ip} is {c}")).collect();
+    format!(
+        "warning: {host} resolves to addresses of several classes ({}), so its address \
+         class is not recorded and a DNS change to an internal address goes unnoticed: \
+         once it resolves to one class only, add \"{host}\" = \"<class>\" to address_class \
+         under [source] in apisip.toml. Until then, an entry makes apisip refuse the host",
+        found.join(", ")
+    )
 }
 
 /// The class `address_class` records for `host`. URL hosts are lowercase,
@@ -523,10 +547,10 @@ mod tests {
     fn records_and_pins_localhost() {
         let mut s = source("http://localhost:1/v1", None);
         assert_eq!(
-            record(&s),
+            record(&s).0,
             BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
         );
-        s.address_class = record(&s);
+        s.address_class = record(&s).0;
         let pins = pinned(&s).unwrap();
         assert_eq!(pins[0].0, "localhost");
         assert!(pins[0].1.iter().all(|a| a.ip().is_loopback()));
@@ -538,6 +562,37 @@ mod tests {
             pinned(&s).is_err(),
             "a key in another case is still checked"
         );
+    }
+
+    #[test]
+    fn a_host_of_several_classes_is_explained_and_not_recorded() {
+        let addrs = ["93.184.216.34:0", "93.184.216.35:0", "10.0.0.5:0"];
+        FAKE_DNS.with_borrow_mut(|f| {
+            f.insert(
+                "mixed.invalid".into(),
+                addrs.map(|a| a.parse().unwrap()).into(),
+            );
+        });
+        let mut s = source("https://mixed.invalid/v1", Some("http://localhost:1/token"));
+        let (classes, warnings) = record(&s);
+        assert_eq!(
+            classes,
+            BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
+        );
+        assert_eq!(warnings.len(), 1, "{warnings:?}");
+        for part in [
+            "mixed.invalid resolves to addresses of several classes",
+            "(93.184.216.34 is public, 10.0.0.5 is private)",
+            "add \"mixed.invalid\" = \"<class>\" to address_class under [source]",
+        ] {
+            assert!(warnings[0].contains(part), "{part}: {}", warnings[0]);
+        }
+
+        // As the warning says, no entry is accepted while the classes differ.
+        for class in [AddressClass::Public, AddressClass::Private] {
+            s.address_class = [("mixed.invalid".to_string(), class)].into();
+            assert!(pinned(&s).is_err(), "{class}");
+        }
     }
 
     #[test]
@@ -622,7 +677,7 @@ mod tests {
             Some("${APISIP_ADDR_TEST_NEVER_SET}"),
         );
         assert_eq!(
-            record(&s),
+            record(&s).0,
             BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
         );
         assert_eq!(host_names(&s).unwrap(), ["localhost"]);
@@ -632,7 +687,7 @@ mod tests {
     fn the_spec_host_is_recorded_and_checked_apart_from_run() {
         let mut s = source("http://127.0.0.1:1/v1", None);
         s.spec = "http://localhost:1/openapi.json".into();
-        let classes = record(&s);
+        let classes = record(&s).0;
         assert_eq!(
             classes,
             BTreeMap::from([("localhost".to_string(), AddressClass::Loopback)])
