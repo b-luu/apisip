@@ -192,7 +192,8 @@ fn table(
             last.map(run_label).unwrap_or_else(|| "never".into()),
             last.map(|r| r.report.pages.to_string())
                 .unwrap_or_else(|| "-".into()),
-            last.map(|r| r.report.records.to_string())
+            last.filter(|r| r.report.status == StreamStatus::Committed)
+                .map(|r| r.report.records.to_string())
                 .unwrap_or_else(|| "-".into()),
             quarantined,
             last.map(|r| drift_fields(&r.report).to_string())
@@ -200,7 +201,8 @@ fn table(
         );
     }
     println!(
-        "\nLAST RUN, PAGES, RECORDS and DRIFT are from the last fetch; QUARANTINED counts every quarantine file."
+        "\nLAST RUN, PAGES, RECORDS and DRIFT are from the last fetch; QUARANTINED counts every quarantine file.\n\
+         RECORDS is - when that fetch failed: `apisip inspect <stream>` shows what it read and wrote."
     );
     if max_pages > 0 {
         println!(
@@ -249,12 +251,24 @@ async fn detail(
             RunKind::Fetch => format!("{}, ", pages(rep.pages)),
             RunKind::Replay => String::new(),
         };
+        let counts = match rep.status {
+            StreamStatus::Committed => {
+                format!("{} records, {} quarantined", rep.records, rep.quarantined)
+            }
+            // Only the listed files reached the destination.
+            StreamStatus::Failed => {
+                let records = match r.kind {
+                    RunKind::Fetch => format!("{} records read", rep.records + rep.quarantined),
+                    // A replay counts the records it kept only once their file is done.
+                    RunKind::Replay => format!("{} records passed", rep.records),
+                };
+                format!("{records}, {} file(s) written", rep.files.len())
+            }
+        };
         let mut line = format!(
-            "  {:<28} {:<26} {pages_prefix}{} records, {} quarantined",
+            "  {:<28} {:<26} {pages_prefix}{counts}",
             r.run_id,
-            run_label(r),
-            rep.records,
-            rep.quarantined
+            run_label(r)
         );
         if rep.unchanged > 0 {
             line.push_str(&format!(", {} unchanged", rep.unchanged));
