@@ -655,6 +655,45 @@ fn a_crash_after_the_move_only_repeats_records() {
 // Fail points exist in debug builds only.
 #[cfg(debug_assertions)]
 #[test]
+fn inspect_does_not_show_a_failed_run_as_saved_records() {
+    let mock = Mock::start();
+    // The data file and the quarantine file, when the run fails after the move.
+    for (point, written) in [("after_staging", 0), ("after_move", 2)] {
+        let dir = tempfile::tempdir().unwrap();
+        let d = dir.path();
+        init(&mock, d, &["--format", "parquet", "--streams", "users"]);
+        let config = d.join("apisip.toml");
+        let text = std::fs::read_to_string(&config).unwrap();
+        // One of the 25 records goes to quarantine.
+        std::fs::write(
+            &config,
+            text.replace("name = \"users\"\n", "name = \"users\"\ncast = \"none\"\n"),
+        )
+        .unwrap();
+        apisip(d)
+            .arg("run")
+            .env("APISIP_FAIL_POINT", point)
+            .assert()
+            .failure();
+        let on_disk = files(&d.join("data/users"), "parquet").len()
+            + files(&d.join("data/users"), "jsonl").len();
+        assert_eq!(on_disk, written, "{point}");
+
+        let out = stdout(&apisip(d).arg("inspect").assert().success());
+        let users = out.lines().find(|l| l.starts_with("users ")).unwrap();
+        let users = users.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(users.contains(" failed 3 - "), "{point}: {out}");
+
+        let out = stdout(&apisip(d).args(["inspect", "users"]).assert().success());
+        let expected = format!("failed 3 pages, 25 records read, {written} file(s) written");
+        let runs = out.split_whitespace().collect::<Vec<_>>().join(" ");
+        assert!(runs.contains(&expected), "{point}: {out}");
+    }
+}
+
+// Fail points exist in debug builds only.
+#[cfg(debug_assertions)]
+#[test]
 fn a_replay_that_stops_halfway_commits_each_record_once() {
     let mock = Mock::start();
     let dir = tempfile::tempdir().unwrap();
@@ -682,6 +721,11 @@ fn a_replay_that_stops_halfway_commits_each_record_once() {
         files(&d.join("data/users/_quarantine"), "jsonl").len(),
         1,
         "the quarantine file outlives a replay that stopped"
+    );
+    let out = stdout(&apisip(d).args(["inspect", "users"]).assert().success());
+    assert!(
+        out.contains("failed (replay) 1 records passed, 1 file(s) written"),
+        "{out}"
     );
     let out = stdout(&apisip(d).arg("replay").assert().success());
     assert!(out.contains("1 record(s) moved into the data"), "{out}");
