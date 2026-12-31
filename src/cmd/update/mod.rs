@@ -149,7 +149,13 @@ impl Plan {
             )
         })?;
         let base = Config::parse(&base_text).context("invalid .apisip/baseline.toml")?;
-        let old_spec = ws.load_spec(&mine).await.ok();
+        let old_spec = ws.read_spec_snapshot(&mine).ok().flatten();
+        if old_spec.is_none() {
+            eprintln!(
+                "warning: .apisip/spec.json is missing or unreadable, so `update` cannot tell \
+                 whether the auth schemes changed"
+            );
+        }
 
         let (src, dir) = match &o.spec {
             Some(s) => (s, std::env::current_dir()?),
