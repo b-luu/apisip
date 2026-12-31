@@ -67,7 +67,7 @@ jobs:
             || { echo "::error::DIST_VERSION in install-dist differs from cargo-dist-version"; exit 1; }
           sed -i '/^allow-dirty/d' dist-workspace.toml
           nix develop -c dist generate --mode ci
-          sed -i 's|/download/v[0-9.]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' .github/workflows/release.yml
+          sed -i 's|/download/v[^/]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' .github/workflows/release.yml
           git apply .github/release-edits.patch
           git checkout dist-workspace.toml
           git add --intent-to-add . && git diff --exit-code

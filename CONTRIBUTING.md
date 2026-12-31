@@ -162,7 +162,7 @@ Maintainers only. Releases follow the conventional commits on `main`.
   test "$(sed -n 's/^ *DIST_VERSION: //p' .github/actions/install-dist/action.yml)" = "v$(sed -n 's/^cargo-dist-version = "\(.*\)"/\1/p' dist-workspace.toml)"
   sed -i.bak '/^allow-dirty/d' dist-workspace.toml && rm dist-workspace.toml.bak
   nix develop -c dist generate --mode ci
-  sed -i.bak 's|/download/v[0-9.]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' \
+  sed -i.bak 's|/download/v[^/]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' \
     .github/workflows/release.yml && rm .github/workflows/release.yml.bak
   git apply .github/release-edits.patch
   git checkout dist-workspace.toml
@@ -182,7 +182,7 @@ Maintainers only. Releases follow the conventional commits on `main`.
   ```sh
   sed -i.bak '/^allow-dirty/d' dist-workspace.toml && rm dist-workspace.toml.bak
   nix develop -c dist generate --mode ci
-  sed -i.bak 's|/download/v[0-9.]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' \
+  sed -i.bak 's|/download/v[^/]*/cargo-dist-installer|/download/DIST_VERSION/cargo-dist-installer|' \
     .github/workflows/release.yml && rm .github/workflows/release.yml.bak
   git diff -R -U1 .github/workflows/release.yml > .github/release-edits.patch
   git checkout dist-workspace.toml .github/workflows/release.yml
